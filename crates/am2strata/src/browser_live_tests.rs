@@ -53,6 +53,11 @@ async fn serve() -> String {
     let app = axum::Router::new()
         .route("/form", get(|| async { Html(FORM) }))
         .route("/sent", get(|| async { Html("<title>Thanks</title>sent") }))
+        .route("/remember", get(|| async { (
+            [("set-cookie", "visitor=seen; Path=/; Max-Age=86400")],
+            Html("<title>Remember</title><script>localStorage.setItem('mark','set')</script>set")) }))
+        .route("/look", get(|h: axum::http::HeaderMap| async move { Html(format!(
+            "<title>Look</title><p id=c>{}</p>", h.get("cookie").and_then(|v| v.to_str().ok()).unwrap_or("none"))) }))
         .route("/merged", get(|| async { Html(MERGED) }))
         .route("/footnotes", get(|| async { Html(FOOTNOTES) }))
         .route("/map", get(|| async { Html(MAP) }))
@@ -66,7 +71,11 @@ async fn serve() -> String {
 }
 
 fn chrome() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("AM2_TEST_CHROME").map(PathBuf::from).filter(|p| p.is_file()) { return Some(p); }
+    // CI's ci.yml sets AM2_TEST_CHROME; release.yml sets AM2STRATA_TEST_CHROME (the chrome-headless-shell it downloads):
+    // without reading it, the macOS Intel runner fell back to the full Chrome app, whose input events hung the map test
+    for var in ["AM2_TEST_CHROME", "AM2STRATA_TEST_CHROME"] {
+        if let Some(p) = std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_file()) { return Some(p); }
+    }
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     for d in [home.join("Development/Strata-data"), home.join(".local/share/am2strata")] {
         if let Some(p) = find_chrome(&d) { return Some(p); }
@@ -88,8 +97,18 @@ fn tmp() -> PathBuf {
     d
 }
 
+/// The page's answer to `js`: tried again for up to 10 s while the page is still loading or its script not yet run
+/// (a slow runner, the macOS Intel one, read a page before its script had made `window.log`).
 async fn eval(b: &Browsers, conv: &str, js: &str) -> Value {
-    b.current(conv).await.unwrap().evaluate(js).await.unwrap().into_value::<Value>().unwrap()
+    let mut last = String::new();
+    for _ in 0..50 {
+        match b.current(conv).await.unwrap().evaluate(js).await {
+            Ok(v) => return v.into_value::<Value>().unwrap(),
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    panic!("the page did not answer {js:?} in 10 s: {last}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -178,8 +197,10 @@ async fn the_browser_tools_work_on_real_pages() {
     b.call(c, "browser_key", &json!({"keys": "ArrowLeft", "times": 2})).await.unwrap();
     b.call(c, "browser_key", &json!({"keys": "Ctrl+a"})).await.unwrap();
     b.call(c, "browser_key", &json!({"keys": "+"})).await.unwrap();
+    // the page's own record of what it got (printed in full when it differs: a macOS runner once did, without saying how)
     let log = eval(&b, c, "window.log.join('|')").await;
-    assert_eq!(log, json!("drag -100,50|wheel -1|wheel -1|wheel 1|dbl|right|key ArrowLeft|key ArrowLeft|key a ctrl|key +"));
+    let want = "drag -100,50|wheel -1|wheel -1|wheel 1|dbl|right|key ArrowLeft|key ArrowLeft|key a ctrl|key +";
+    assert_eq!(log.as_str(), Some(want), "the map page got {log} on {}", std::env::consts::OS);
 
     // ---- site checks: status, console and script errors, failed requests, broken links; console listing
     b.call(c, "browser_open", &json!({"url": format!("{base}/errors")})).await.unwrap();
@@ -235,4 +256,28 @@ async fn the_browser_tools_work_on_real_pages() {
 
     b.close().await;
     let _ = std::fs::remove_dir_all(data);
+}
+
+/// Each browser-use session is thrown away: what one stores (a cookie, local storage) another never sees, and it is gone
+/// once the session ends, when the same conversation starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_browser_session_is_thrown_away_when_it_ends() {
+    let data = tmp();
+    let Some(b) = browsers(&data) else { return };
+    let base = serve().await;
+    b.call("one", "browser_open", &json!({"url": format!("{base}/remember")})).await.unwrap();
+    b.call("one", "browser_open", &json!({"url": format!("{base}/look")})).await.unwrap();
+    assert_eq!(eval(&b, "one", "document.getElementById('c').textContent").await, json!("visitor=seen"), "the session keeps its own cookie");
+    assert_eq!(eval(&b, "one", "localStorage.getItem('mark')").await, json!("set"));
+    // another session at the same time: nothing of the first
+    b.call("two", "browser_open", &json!({"url": format!("{base}/look")})).await.unwrap();
+    assert_eq!(eval(&b, "two", "document.getElementById('c').textContent").await, json!("none"), "another session sees no cookie");
+    assert_eq!(eval(&b, "two", "String(localStorage.getItem('mark'))").await, json!("null"));
+    // the first session ends: its context goes; the same conversation starts clean
+    b.close_session("one").await;
+    b.call("one", "browser_open", &json!({"url": format!("{base}/look")})).await.unwrap();
+    assert_eq!(eval(&b, "one", "document.getElementById('c').textContent").await, json!("none"), "nothing kept after the session ended");
+    assert_eq!(eval(&b, "one", "String(localStorage.getItem('mark'))").await, json!("null"));
+    b.close().await;
+    let _ = std::fs::remove_dir_all(&data);
 }
