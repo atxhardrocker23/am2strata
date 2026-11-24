@@ -1,4 +1,4 @@
-//! am2Strata: a local AI server, written in Rust.
+//! Prastara: a local AI server, written in Rust.
 //!
 //! Serves every installed model (the `strata-*.json` run configs of the models folder) through one address,
 //! switching between them on request, with the OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`) APIs,
@@ -45,7 +45,9 @@ mod mcp;
 mod memory;
 mod media;
 mod compose;
+mod captions;
 mod media_check;
+mod media_analyze;
 mod media_dub;
 mod media_jobs;
 mod model_remove;
@@ -75,7 +77,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tower_http::services::{ServeDir, ServeFile};
 
 #[derive(Parser)]
-#[command(name = "am2strata", version, about = "am2Strata: every installed model behind one address - OpenAI, Anthropic and Responses APIs, MCP tools, the web app")]
+#[command(name = "am2strata", version, about = "Prastara: every installed model behind one address - OpenAI, Anthropic and Responses APIs, MCP tools, the web app")]
 struct Args {
     /// folder with the strata-<model>.json run configs and the engines
     #[arg(long, default_value = "~/Development/PolyStrata")]
@@ -92,7 +94,7 @@ struct Args {
     /// API key (default: the default model's config api_key)
     #[arg(long)]
     api_key: Option<String>,
-    /// the web app's files (default: the am2Strata app, web/ in the folder the binary was built in)
+    /// the web app's files (default: the Prastara app, web/ in the folder the binary was built in)
     #[arg(long)]
     web_dir: Option<String>,
     /// keep the last 100 API calls (bodies, output, timings) in memory for /api-monitor (also "api_monitor": true
@@ -154,7 +156,7 @@ pub fn foreign_origin(state: &AppState, headers: &HeaderMap) -> bool {
 
 pub fn not_own_page(what: &str) -> Response {
     error(StatusCode::FORBIDDEN, "permission_error",
-          format!("{what} only from am2Strata's own page (or an origin in the config's trusted_origins)"))
+          format!("{what} only from Prastara's own page (or an origin in the config's trusted_origins)"))
 }
 
 /// The priority and client of a request, for the queue: high for this server's own page (a person waiting), normal
@@ -275,6 +277,34 @@ pub fn authorized_or_master(state: &AppState, headers: &HeaderMap) -> bool {
     authorized(state, headers) || clients::given_key(headers).is_some_and(|k| state.cluster.is_master_key(k, cluster_tls::peer_of(headers)))
 }
 
+/// On a worker: the request came from a cluster master, with the key this worker gave it (on its pinned link).
+pub fn is_master_request(state: &AppState, headers: &HeaderMap) -> bool {
+    !authorized(state, headers)
+        && clients::given_key(headers).is_some_and(|k| state.cluster.is_master_key(k, cluster_tls::peer_of(headers)))
+}
+
+/// On a worker: the tool sets a master sent with a request it routed here (x-strata-routed-tools: the caller's
+/// profile on the master, without memory and MCP, which stay there), as a profile of its own. None without the header.
+pub fn routed_profile(state: &AppState, headers: &HeaderMap) -> Option<clients::Profile> {
+    if !is_master_request(state, headers) {
+        return None;
+    }
+    let sets = headers.get("x-strata-routed-tools")?.to_str().ok()?;
+    let tools = sets.split(',').map(str::trim).filter(|t| *t != "memory" && clients::SETS.contains(t)).map(str::to_string).collect();
+    let who = headers.get("x-strata-routed-for").and_then(|v| v.to_str().ok()).unwrap_or("master");
+    Some(clients::Profile::generated(format!("routed:{who}"), tools, "routed".into()))
+}
+
+/// Run a request's work as its own task (with the queue's priority and client carried over) and wait for it. If the
+/// client goes away, only the waiting stops: the work finishes and its GPU turn is held until then.
+pub async fn run_detached<F>(fut: F) -> Response
+where F: std::future::Future<Output = Response> + Send + 'static {
+    match tokio::spawn(crate::queue::carry(fut)).await {
+        Ok(r) => r,
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "server_error", format!("the job stopped: {e}")),
+    }
+}
+
 pub fn api_authorized(state: &AppState, headers: &HeaderMap) -> bool {
     api_access(state, headers).is_some()
 }
@@ -360,7 +390,7 @@ fn expand(p: &str) -> PathBuf {
     }
 }
 
-/// am2Strata's own web app: `web/` beside the binary or in a folder above it (target/release/am2strata ->
+/// Prastara's own web app: `web/` beside the binary or in a folder above it (target/release/am2strata ->
 /// <am2strata folder>/web), so the folder can be moved or renamed.
 fn own_web_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
@@ -568,8 +598,9 @@ async fn main() -> Result<()> {
     workshop::Workshop::init(&dir, &expand(&args.data_dir), &first.cfg.rest).set_server(&host, port, state.api_key.clone());
     let web_dir = match args.web_dir.map(|p| expand(&p)) {
         Some(d) => d,
-        None => own_web_dir().context("the am2Strata web app (web/ in the am2strata folder) was not found; pass --web-dir")?,
+        None => own_web_dir().context("the Prastara web app (web/ in the am2strata folder) was not found; pass --web-dir")?,
     };
+    captions::set_font_dir(&web_dir); // the caption fonts ship in web/fonts/captions
     let app = Router::new()
         .route("/health", get(web::health))
         .route("/api/health", get(unsloth::health))
@@ -622,6 +653,7 @@ async fn main() -> Result<()> {
         .route("/v1/media/videos/compose", post(compose::compose_videos))
         .route("/v1/media/thumbnails", post(compose::thumbnails))
         .route("/v1/media/check", post(media_check::check_endpoint))
+        .route("/v1/media/analyze", post(media_analyze::analyze_endpoint))
         .route("/v1/media/dub", post(media_dub::dub_endpoint))
         .route("/api/jobs/{id}", get(media_jobs::status))
         .route("/v1/search/images", post(image_search::images))

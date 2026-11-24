@@ -9,6 +9,7 @@ members = [
     "crates/strata-gguf",
     "crates/strata-hub",
     "crates/strata-pack",
+    "crates/am2pack",
     "crates/strata-workshop",
     "crates/am2strata",
 ]

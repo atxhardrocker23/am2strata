@@ -1445,6 +1445,21 @@ fn an_answer_for_a_client_that_went_away_does_not_go_to_the_next_request() {
     assert_eq!((code, r["task"].as_str()), (200, Some("transcribe")), "{r}");
 }
 
+/// 2026-11-19, Prastara's producer: a `media image` client with a 60 s timeout gave up while the picture was made;
+/// the handler (and its GPU turn) was dropped, the queue gave the GPU to the next chat, and the text model was started
+/// again and again over the media engine still working on the GPU. Now the job keeps its turn until it is done.
+#[test]
+fn a_media_job_keeps_the_gpu_after_its_client_gives_up() {
+    let s = Server::start(&[Model::default()], &[ids("x")], json!({"media_delay_ms": 2500, "mem_gb": 64}));
+    let gone = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_millis(300)).build().unwrap()
+        .post(format!("{}/v1/images/generations", s.base)).bearer_auth(KEY).json(&json!({"prompt": "a lighthouse"})).send();
+    assert!(gone.is_err(), "the client should have timed out");
+    // a moment later the engine is still working: the queue still shows the media job running
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let (_, q) = s.get("/api/queue", true);
+    assert_eq!(q["running"]["kind"], "media", "the media job still holds the GPU after its client left: {q}");
+}
+
 #[test]
 fn the_media_catalog_answers_at_once_while_an_image_is_made() {
     let s = Server::start(&[Model::default()], &[ids("x")], json!({"media_delay_ms": 3000}));
@@ -2602,7 +2617,7 @@ fn the_connect_page_lists_the_coding_agents_for_this_server_or_another() {
     assert!(get("cursor-agent")["why"].as_str().is_some());
     assert_eq!(r["model"], Model::default().id, "the loaded model");
     assert!(!r.to_string().contains(KEY), "the key is never in a guide");
-    // another am2Strata, with another model
+    // another Prastara, with another model
     let (_, r) = s.get("/api/agents?url=http://192.168.1.20:8000/&model=tiel", true);
     assert_eq!((r["url"].as_str(), r["model"].as_str()), (Some("http://192.168.1.20:8000"), Some("tiel")));
     let pi = r["agents"].as_array().unwrap().iter().find(|a| a["name"] == "omp").unwrap().clone();

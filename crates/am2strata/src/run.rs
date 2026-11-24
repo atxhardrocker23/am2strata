@@ -10,11 +10,10 @@ use std::sync::Arc;
 use strata_engine::vision::normalize_image;
 use strata_engine::GenEvent;
 use strata_frontend::images::{expand_images, images_of};
-use strata_frontend::output::{Event, OutputParser};
+use strata_frontend::output::{Event, InklingParser, OutputParser, Reply, ReplyText};
 use strata_frontend::request::forced_call;
 use strata_frontend::Prepared;
 use strata_protocol::{Images, Sampling};
-use strata_tokenizer::Detokenizer;
 use tokio::sync::mpsc;
 
 /// The engine keeps a few tokens of slack at the end of the context (serve/server.py CTX_SLACK).
@@ -476,15 +475,21 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
     let by_context = ctx > 0 && max_new >= room;
     let mut budget = if thinking { thinking_budget(asked_budget, max_new, answer_room, by_context) } else { None };
     let mut force = forced_call(opts.tool_choice.as_ref(), prep.tools.as_deref());
-    let mut parser = if loaded.call_format == strata_frontend::formats::CallFormat::Gemma {
+    // how the model writes its parts: Inkling marks them by special tokens, so the parser is fed the token ids and
+    // reads them; every other format writes text tags, so each token's decoded text is fed to the shared OutputParser.
+    let tok = loaded.tok.clone();
+    let dec = move |id: u32| tok.token_bytes(id).unwrap_or_default();
+    let mut parser: Box<dyn Reply> = if loaded.call_format == strata_frontend::formats::CallFormat::Inkling {
+        Box::new(InklingParser::new(dec))
+    } else if loaded.call_format == strata_frontend::formats::CallFormat::Gemma {
         let opened = !loaded.think_open_ids.is_empty() && ids.ends_with(&loaded.think_open_ids);
-        OutputParser::with_format(thinking, prep.tools.as_deref(), opts.stream_tools, loaded.call_format, opened)
+        Box::new(ReplyText::new(OutputParser::with_format(thinking, prep.tools.as_deref(), opts.stream_tools, loaded.call_format, opened), Arc::new(dec)))
     } else if loaded.call_format == strata_frontend::formats::CallFormat::Glm {
         // GLM's template opens <think> in the prompt; Flint writes it itself, which the parser takes as the opening
         let opened = prompt.opens_reasoning || (!loaded.think_open_ids.is_empty() && ids.ends_with(&loaded.think_open_ids));
-        OutputParser::with_format(opened, prep.tools.as_deref(), opts.stream_tools, loaded.call_format, opened)
+        Box::new(ReplyText::new(OutputParser::with_format(opened, prep.tools.as_deref(), opts.stream_tools, loaded.call_format, opened), Arc::new(dec)))
     } else {
-        OutputParser::with_format(prompt.opens_reasoning, prep.tools.as_deref(), opts.stream_tools, loaded.call_format, false)
+        Box::new(ReplyText::new(OutputParser::with_format(prompt.opens_reasoning, prep.tools.as_deref(), opts.stream_tools, loaded.call_format, false), Arc::new(dec)))
     };
     // the config's "tool_call_recovery" (Kolibri 1): a declared tool's call written as JSON inside <tool_call>
     parser.set_recover(loaded.entry.cfg.rest.get("tool_call_recovery") != Some(&Value::Bool(false)));
@@ -492,8 +497,11 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
     let mut opening = Vec::new();
     if let (Some(f), false) = (&force, thinking) {
         // without thinking the prompt ends with the forced opening, read as if the model had written it
-        ids.extend(loaded.tok.encode(f, true).map_err(|e| Refusal(500, e.to_string()))?);
-        opening = parser.feed(f).map_err(|e| Refusal(500, e.0))?;
+        let opening_ids = loaded.tok.encode(f, true).map_err(|e| Refusal(500, e.to_string()))?;
+        ids.extend(opening_ids.clone());
+        for id in opening_ids {
+            opening.extend(parser.feed(id));
+        }
         force = None;
     }
     let turn_at = strata_protocol::turn_at(&ids, &loaded.turn_ids);
@@ -507,7 +515,6 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
         let _turn = turn; // held until this request ends
         // a prompt snapshot on the SSD that gives more of this prompt than the engine holds is read back first
         mgr_task.snapshots.before(&lc, &ids, images.is_some()).await;
-        let mut detok = Detokenizer::new();
         let mut cut = StopCutter { stops, held: String::new(), hit: None };
         let mut prompt_ids = ids;
         let (mut n, mut thought) = (0usize, 0usize);
@@ -587,15 +594,7 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
                         }
                         seg.push(t);
                         generated.push(t);
-                        let text = lc.tok.token_bytes(t).map(|b| detok.push(&b)).unwrap_or_default();
-                        let evs = match parser.feed(&text) {
-                            Ok(e) => e,
-                            Err(e) => {
-                                record.fail();
-                                let _ = tx.send(RunEvent::Error(e.0)).await;
-                                return;
-                            }
-                        };
+                        let evs = parser.feed(t);
                         let writes_call = evs.iter().any(|e| matches!(e, Event::ToolStart { .. } | Event::ToolCall(_)));
                         if !emit!(evs) {
                             return; // the client left: dropping rx makes the engine STOP
@@ -604,7 +603,7 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
                             break;
                         }
                         if let Some(recover) = loop_recovery {
-                            if !recovered && parser.in_reasoning() && n >= next_loop_check && parser.is_clean() && !detok.has_pending() {
+                            if !recovered && parser.in_reasoning() && n >= next_loop_check && parser.is_clean() && !parser.has_pending() {
                                 next_loop_check = n + LOOP_CHECK_EVERY;
                                 let cov = reasoning_repeat_coverage(&reasoning_text);
                                 if cov >= LOOP_COVERAGE {
@@ -628,7 +627,7 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
                         if let Some(b) = budget {
                             if parser.in_reasoning() {
                                 thought += 1;
-                                if thought >= b && parser.is_clean() && !detok.has_pending() {
+                                if thought >= b && parser.is_clean() && !parser.has_pending() {
                                     wrap = true;
                                     break;
                                 }
@@ -637,7 +636,7 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
                         if force.is_some() {
                             if writes_call {
                                 force = None; // the model is writing a call of its own
-                            } else if parser.at_clean_content() && !detok.has_pending() {
+                            } else if parser.at_clean_content() && !parser.has_pending() {
                                 opens = true;
                                 break;
                             }
@@ -693,18 +692,9 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
                     for t in &extra {
                         n += 1;
                         generated.push(*t);
-                        let piece = lc.tok.token_bytes(*t).map(|b| detok.push(&b)).unwrap_or_default();
-                        match parser.feed(&piece) {
-                            Ok(evs) => {
-                                if !emit!(evs) {
-                                    return;
-                                }
-                            }
-                            Err(e) => {
-                                record.fail();
-                                let _ = tx.send(RunEvent::Error(e.0)).await;
-                                return;
-                            }
+                        let evs = parser.feed(*t);
+                        if !emit!(evs) {
+                            return;
                         }
                     }
                     prompt_ids.extend(seg);
@@ -750,31 +740,22 @@ pub async fn start(mgr: Arc<Manager>, loaded: Arc<Loaded>, prep: Prepared, req: 
             for t in &extra {
                 n += 1;
                 generated.push(*t);
-                let piece = lc.tok.token_bytes(*t).map(|b| detok.push(&b)).unwrap_or_default();
-                match parser.feed(&piece) {
-                    Ok(evs) => {
-                        if !emit!(evs) {
-                            return;
-                        }
-                    }
-                    Err(e) => {
-                        record.fail();
-                        let _ = tx.send(RunEvent::Error(e.0)).await;
-                        return;
-                    }
+                let evs = parser.feed(*t);
+                if !emit!(evs) {
+                    return;
                 }
             }
             prompt_ids.extend(seg);
             prompt_ids.extend(extra);
         };
         let (finish, stop) = summary;
-        if !parser.notes.is_empty() || parser.stray_think > 0 {
-            let mut what: Vec<String> = parser.notes.clone();
+        if !parser.notes().is_empty() || parser.stray_think() > 0 {
+            let mut what: Vec<String> = parser.notes().to_vec();
             what.sort();
             what.dedup();
             tracing::info!("output repaired: {} tool argument(s) ({}), {} extra closing think tag(s) dropped",
-                           parser.notes.len(), what.join("; "), parser.stray_think);
-            record.parser_repairs(parser.notes.len(), parser.stray_think);
+                           parser.notes().len(), what.join("; "), parser.stray_think());
+            record.parser_repairs(parser.notes().len(), parser.stray_think());
         }
         if preserve {
             lc.remember_reasoning(&answer_text, &reasoning_text);
