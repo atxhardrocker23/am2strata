@@ -101,8 +101,8 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
         args: Vec<String>,
     },
-    /// model packs (.am2aipac): one file holding a model, its image projector and its experts laid out for a fast
-    /// load: `pack build --model m.gguf --mmproj mmproj.gguf --out m.am2aipac`, `pack inspect|verify|unpack`
+    /// model packs (Kosha, .kosha; older .am2aipac files are read too): one file holding a model, its image projector and its experts laid out for a fast
+    /// load: `pack build --model m.gguf --mmproj mmproj.gguf --out m.kosha`, `pack inspect|verify|unpack`
     #[cfg(feature = "pack")]
     Pack {
         #[command(subcommand)]
@@ -155,13 +155,15 @@ enum Cmd {
     },
     /// the Workshop through the running server (its jobs show in the web app's Workshop tab):
     /// convert <hf-folder> | quantize <gguf> --type q4_k | merge <base> <adapter> | strata <gguf> [--name N]
-    /// | datagen [<doc>] --source <doc> --recipe qa --count 100 | upload <file> | dataset <jsonl>
+    /// | loop <hf-folder> 12..24x2 (a looped copy: blocks 12-23 run twice, behind gates that start closed)
+    /// | datagen [<doc>] --source <doc> --recipe qa|chat|instruct|code|indic|translate --count 100 | upload <file>
+    /// | dataset <jsonl> | library [<search>] | library-init <recipe>
     /// | jobs | job <id> | cancel <id> | files
     Workshop {
         action: String,
-        /// convert/quantize: the input; merge: the base model; job/cancel: the job id
+        /// convert/quantize/loop: the input; merge: the base model; job/cancel: the job id
         first: Option<String>,
-        /// merge: the adapter folder
+        /// merge: the adapter folder; loop: the blocks and passes, <start>..<end>[x<passes>]
         second: Option<String>,
         #[arg(long)]
         out: Option<String>,
@@ -1127,7 +1129,7 @@ enum PackCmd {
         /// run defaults, a JSON object (context length, device split, sampling)
         #[arg(long)]
         defaults: Option<PathBuf>,
-        /// the pack to write: <name>.am2aipac
+        /// the pack to write: <name>.kosha
         #[arg(long)]
         out: PathBuf,
         /// the pack's name (default: the output file's name)
@@ -1356,8 +1358,8 @@ fn media_pull(model: &str, data_dir: &Path) -> ExitCode {
 /// `workshop datagen` (training data written by the loaded model) and `workshop dataset` (paging through one).
 #[derive(clap::Args, Debug, Default)]
 struct DatagenOpts {
-    /// datagen: qa (questions and answers from documents), chat (multi-turn chats about them) or instruct (more like
-    /// the --seeds examples)
+    /// datagen: qa (questions and answers from documents), chat (multi-turn chats about them), instruct (more like
+    /// the --seeds examples), or the built-in code, indic (15 Indian languages) and translate (English <-> them)
     #[arg(long)]
     recipe: Option<String>,
     /// datagen: a document or folder (repeat it); text, Markdown, code, HTML or PDF
@@ -1380,8 +1382,19 @@ struct DatagenOpts {
     min_score: Option<u64>,
     #[arg(long)]
     topic: Option<String>,
+    /// datagen: the language to write in; indic/translate: Indian languages (hi,ta,... or names; all when not given);
+    /// code: programming languages
     #[arg(long)]
     language: Option<String>,
+    /// datagen code/indic/translate: the draw from the built-in catalogue
+    #[arg(long)]
+    seed: Option<u64>,
+    /// datagen code: compile each self-contained Rust answer and drop those that fail
+    #[arg(long)]
+    check_code: bool,
+    /// datagen: the model to write with (any the server lists; default the loaded one)
+    #[arg(long = "writer")]
+    writer: Option<String>,
     /// dataset: the first record to show, and how many
     #[arg(long, default_value_t = 0)]
     offset: usize,
@@ -1426,6 +1439,15 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
             "merge" => serde_json::json!({"kind": "merge", "base": abs(first.clone().ok_or("merge <base-folder> <adapter-folder>")?),
                                           "adapter": abs(second.clone().ok_or("merge <base-folder> <adapter-folder>")?),
                                           "output": out.clone().map(abs)}),
+            "loop" => {
+                const USE: &str = "loop <hf-folder> <start>..<end>[x<passes>] (e.g. 12..24x2: blocks 12 to 23 run twice)";
+                let spec = second.clone().ok_or(USE)?;
+                let (range, passes) = spec.split_once('x').map_or((spec.as_str(), "2"), |(r, p)| (r, p));
+                let (a, b) = range.split_once("..").ok_or(USE)?;
+                let num = |v: &str| v.trim().parse::<u64>().map_err(|_| USE.to_string());
+                serde_json::json!({"kind": "loop", "input": abs(first.clone().ok_or(USE)?), "start": num(a)?, "end": num(b)?,
+                                   "passes": num(passes)?, "output": out.clone().map(abs)})
+            }
             "strata" => serde_json::json!({"kind": "strata", "input": abs(first.clone().ok_or("strata <gguf> [--name N]")?),
                                            "name": install.0.clone(), "display_name": install.1.clone(), "overwrite": install.2}),
             "datagen" => {
@@ -1434,7 +1456,8 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
                 serde_json::json!({"kind": "datagen", "recipe": dg.recipe.clone().unwrap_or_else(|| "qa".into()), "sources": sources,
                                    "seeds": dg.seeds.clone().map(abs), "output": out.clone().map(abs), "count": dg.count,
                                    "per_chunk": dg.per_chunk, "chunk_chars": dg.chunk_chars, "temperature": dg.temperature,
-                                   "min_score": dg.min_score, "topic": dg.topic.clone(), "language": dg.language.clone()})
+                                   "min_score": dg.min_score, "topic": dg.topic.clone(), "language": dg.language.clone(),
+                                   "seed": dg.seed, "check_code": dg.check_code, "model": dg.writer.clone()})
             }
             "upload" => {
                 let file = first.clone().ok_or("upload <file>")?;
@@ -1463,6 +1486,28 @@ fn workshop_cmd(action: &str, first: Option<String>, second: Option<String>, out
             "jobs" => {
                 let j = send(client.get(format!("{url}/v1/workshop/jobs")))?;
                 for x in j["jobs"].as_array().into_iter().flatten() { show(x); }
+                return Ok(());
+            }
+            "library" => {
+                // library [<search>] lists the recipes; library <name> --out x is not here: `library-init <name>`
+                let j = send(client.get(format!("{url}/v1/workshop/library")))?;
+                let q = first.clone().unwrap_or_default().to_lowercase();
+                let mut n = 0;
+                for r in j["recipes"].as_array().into_iter().flatten() {
+                    let hay = format!("{} {} {} {}", r["name"], r["model"], r["description"], r["abilities"]).to_lowercase();
+                    if !q.is_empty() && !hay.contains(&q) { continue; }
+                    n += 1;
+                    println!("{:<34} {:<8} {:<9} {}", r["name"].as_str().unwrap_or(""), r["task"].as_str().unwrap_or(""),
+                             if r["workshop"]["status"] == "trains" { "trains" } else { "not yet" },
+                             r["abilities"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(",")).unwrap_or_default());
+                }
+                println!("{n} recipes; `workshop library-init <name>` sets one up");
+                return Ok(());
+            }
+            "library-init" => {
+                let name = first.clone().ok_or("library-init <recipe name>")?;
+                let j = send(client.post(format!("{url}/v1/workshop/library")).json(&serde_json::json!({"name": name})))?;
+                println!("{}", serde_json::to_string_pretty(&j).unwrap_or_default());
                 return Ok(());
             }
             "files" => {
