@@ -43,6 +43,8 @@
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-settings"/></svg>Settings</button>
     <button class="st-tab" role="tab" id="tab-btn-calls" aria-controls="view-calls" aria-selected="false" data-tab="calls">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-list"/></svg>API calls</button>
+    <button class="st-tab" role="tab" id="tab-btn-armory" aria-controls="view-armory" aria-selected="false" data-tab="armory">
+      <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-layers"/></svg>Armory</button>
   </nav>
   <span class="st-header__spacer"></span>
   <div class="seg seg--3 theme-seg" id="theme-seg" role="radiogroup" aria-label="Theme">
@@ -1315,6 +1317,7 @@
     <p class="muted small calls-off" id="calls-off" hidden>The API monitor is off: start am2Strata with <code>--api-monitor</code> (am2strata-run does
       by default) or set <code>"api_monitor": true</code> in the config.</p>
   </section>
+  <section class="view" id="view-armory" role="tabpanel" aria-labelledby="tab-btn-armory" hidden></section>
 </main>
 
 <!-- ============================ Sampling drawer ============================ -->
@@ -1412,5 +1415,6 @@
 <script src="web/app.js"></script>
 <script src="web/api-keys.js"></script>
 <script src="web/browser.js"></script>
+<script src="web/armory-ui.js"></script>
 </body>
 </html>

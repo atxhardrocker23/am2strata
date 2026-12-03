@@ -41,5 +41,6 @@ strata-tokenizer = { path = "../strata-tokenizer" }
 members = [".", "../strata-gpu"]
 
 [profile.release]
-codegen-units = 16
-incremental = true
+lto = "thin"
+codegen-units = 1
+incremental = false

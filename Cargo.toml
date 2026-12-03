@@ -67,8 +67,8 @@ prost = "0.13"
 [profile.release]
 # Enable thin LTO alongside native target-cpu for release binaries
 lto = "thin"
-codegen-units = 16
-incremental = true
+codegen-units = 1
+incremental = false
 
 [patch.crates-io]
 # zip 9.2.2 (labelled 8.99.0) for CVE-2026-115905 (critical) and CVE-2026-115906 to 115909: the candle fork the Workshop
