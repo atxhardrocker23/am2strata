@@ -642,6 +642,8 @@ async fn main() -> Result<()> {
         .route("/api/datasets/{name}", get(browser_api::dataset_get).delete(browser_api::dataset_delete))
         .route("/v1/mcp/browser", post(browser_api::mcp))
         .route("/api/cache/snapshots/clear", post(web::clear_snapshots))
+        .route("/api/cache/flush", post(web::flush_cache))
+        .route("/v1/cache/flush", post(web::flush_cache))
         .route("/api/models/{id}", axum::routing::delete(model_remove::remove))
         .route("/api/models/{id}/removal", get(model_remove::removal))
         .route("/api/media/models/{name}", axum::routing::delete(model_remove::media_remove))

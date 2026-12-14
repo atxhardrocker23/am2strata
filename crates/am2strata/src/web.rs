@@ -319,6 +319,58 @@ pub async fn clear_snapshots(State(s): State<AppState>, headers: HeaderMap) -> R
     Json(json!({"freed_bytes": s.mgr.snapshots.clear()})).into_response()
 }
 
+/// POST /v1/cache/flush & POST /api/cache/flush: flush active PolyStrata VRAM/RAM conversations to `.bcs` disk cache
+/// and drain async disk writers without unloading model weights from VRAM (PolyStrata PR #737).
+pub async fn flush_cache(State(s): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    if !authorized(&s, &headers) {
+        return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
+    }
+    let parsed: Value = if body.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => return error(StatusCode::BAD_REQUEST, "invalid_request_error", format!("invalid JSON body: {e}")),
+        }
+    };
+    let timeout_ms = parsed.get("timeout_ms").and_then(Value::as_u64).unwrap_or(2500).clamp(100, 30_000);
+    let clear_snaps = parsed.get("clear_snapshots").and_then(Value::as_bool).unwrap_or(false);
+    let _p = s.mgr.queue.enter(crate::queue::Need::Any, "flush", "cache", |_| {}).await;
+    let freed_snapshots = if clear_snaps { s.mgr.snapshots.clear() } else { 0 };
+    let Some(loaded) = s.mgr.current().await else {
+        return Json(json!({
+            "ok": true,
+            "loaded": false,
+            "flushed": 0,
+            "skipped": 0,
+            "timed_out": false,
+            "ms": 0.0,
+            "freed_snapshot_bytes": freed_snapshots
+        })).into_response();
+    };
+    match loaded.engine.flush_cache(timeout_ms).await {
+        Ok((flushed, skipped, timed_out, ms)) => Json(json!({
+            "ok": true,
+            "loaded": true,
+            "model": loaded.entry.id,
+            "flushed": flushed,
+            "skipped": skipped,
+            "timed_out": timed_out,
+            "ms": ms,
+            "freed_snapshot_bytes": freed_snapshots
+        })).into_response(),
+        Err(strata_engine::Error::Refused(why)) => Json(json!({
+            "ok": false,
+            "loaded": true,
+            "model": loaded.entry.id,
+            "supported": false,
+            "reason": why,
+            "freed_snapshot_bytes": freed_snapshots
+        })).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "engine_error", e.to_string()),
+    }
+}
+
 /// GET /api/system: this machine for any client: every GPU, the CPU, the memory (each with its load now) and any NPU or TPU.
 /// On a worker its master's key reads it too (read-only hardware facts), so the master shows every machine.
 pub async fn system(State(s): State<AppState>, headers: HeaderMap) -> Response {

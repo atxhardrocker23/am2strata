@@ -503,6 +503,58 @@ impl Engine {
         }
     }
 
+    /// Batch-safe conversation cache flush (`FLUSH_CACHE timeout_ms=<N>` on PolyStrata `v0.2.20-poly.14`+ / PR #737):
+    /// persists completed VRAM/RAM conversations to the disk tier (`.bcs` / `POLYCNV1`) and drains async disk writers
+    /// while keeping model weights resident in VRAM. Returns `(flushed, skipped, timed_out, ms)`.
+    pub async fn flush_cache(&self, timeout_ms: u64) -> Result<(u64, u64, bool, f64)> {
+        let clamped_ms = timeout_ms.clamp(100, 30_000);
+        let r = self.flush_cache_step(clamped_ms).await;
+        if matches!(r, Err(Error::Died)) {
+            self.inner.broken.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        r
+    }
+
+    async fn flush_cache_step(&self, timeout_ms: u64) -> Result<(u64, u64, bool, f64)> {
+        let _turn = self.inner.turn.lock().await;
+        {
+            let mut stdin = self.inner.stdin.lock().await;
+            let line = format!("FLUSH_CACHE timeout_ms={timeout_ms}\n");
+            if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                return Err(Error::Died);
+            }
+        }
+        let mut events = self.inner.events.lock().await;
+        let wait = Duration::from_millis(timeout_ms.saturating_add(5_000));
+        loop {
+            let ev = match tokio::time::timeout(wait, events.recv()).await {
+                Err(_) => return Err(Error::Refused("timed out waiting for FLUSHED reply from engine".into())),
+                Ok(Some(Some(ev))) => ev,
+                Ok(_) => return Err(Error::Died),
+            };
+            match ev {
+                Event::Info(_) => continue,
+                Event::Err(msg) => return Err(Error::Refused(msg)),
+                Event::Other(line) => {
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    match f.first().copied().unwrap_or("") {
+                        "FLUSHED" => {
+                            let flushed = f.get(1).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            let skipped = f.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+                            let timed_out = f.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) != 0;
+                            let ms = f.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+                            return Ok((flushed, skipped, timed_out, ms));
+                        }
+                        "SERR" => return Err(Error::Refused(line.splitn(4, ' ').nth(3).unwrap_or("refused").to_string())),
+                        "FATAL" => return Err(Error::Died),
+                        _ => return Err(Error::Died),
+                    }
+                }
+                _ => return Err(Error::Died),
+            }
+        }
+    }
+
     /// Can this engine take requests? Not once a request found it gone or out of step, nor once its process has
     /// exited (killed for memory, a crash). An engine being shut down counts as usable until it is gone.
     pub fn usable(&self) -> bool {
