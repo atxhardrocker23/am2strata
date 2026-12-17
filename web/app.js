@@ -376,7 +376,13 @@ async function loadMediaModels() {
   if (media.audio_device) $("audio-device").value = media.audio_device;
   const sttReady = (media.models || []).some((m) => m.kind === "audio" && m.task === "stt" && m.downloaded);
   $("mic-btn").hidden = false;
-  if (!sttReady) $("mic-btn").title = "Speak your message (download Whisper in Settings > Images & Audio if needed)";
+  if (media.stt_model === "gemini-transcribe-1") {
+    $("mic-btn").title = "Speak your message (Gemini Transcribe 1 — instant cloud)";
+  } else if (!sttReady) {
+    $("mic-btn").title = "Speak your message (download Whisper in Settings > Images & Audio if needed)";
+  } else {
+    $("mic-btn").title = "Speak your message (speech to text)";
+  }
   clearTimeout(mmTimer);
   if (media.pull && media.pull.state === "pulling") mmTimer = setTimeout(pullTick, 1000);
 }
@@ -450,18 +456,19 @@ function renderMediaModels() {
   $("mm-list").innerHTML = rows.length ? rows.map((m) => {
     const inUse = (m.kind === "image" && m.name === media.image_model) || (m.kind === "video" && m.name === media.video_model) ||
       (m.kind === "audio" && (m.task === "tts" ? m.name === media.tts_model : m.name === media.stt_model));
-    const facts = [m.family, m.size_gb ? `${m.size_gb} GB` : null, m.gated ? "licence to accept on Hugging Face" : null,
+    const facts = [m.family, m.cloud ? "Cloud API" : (m.size_gb ? `${m.size_gb} GB` : null), m.gated ? "licence to accept on Hugging Face" : null,
       m.license ? `${m.license.name}${m.license.accepted ? " (accepted)" : ""}` : null, m.edits ? "edits images" : null, m.description]
       .filter(Boolean).join(" · ");
     const badge = m.planned ? `<span class="st-badge">Planned (${esc(m.planned)})</span>`
       : inUse ? `<span class="st-badge st-badge--generating">In use</span>`
+      : m.cloud ? `<span class="st-badge">Cloud API</span>`
       : m.downloaded ? `<span class="st-badge">Downloaded</span>` : `<span class="st-badge">Not downloaded</span>`;
     const pulling = p.state === "pulling";
     const btn = m.planned ? ""
       : !m.downloaded ? `<button class="st-btn st-btn--secondary" data-mpull="${esc(m.name)}"${pulling || !media.engine ? " disabled" : ""}>${pulling && p.model === m.name ? (p.total ? `Downloading ${(p.percent || 0).toFixed(0)}%` : "Downloading\u2026") : "Download"}</button>`
       : (m.kind === "image" || m.kind === "video") && !inUse ? `<button class="st-btn st-btn--primary" data-muse="${esc(m.name)}">Use for ${m.kind}s</button>`
       : m.kind === "audio" && !inUse ? `<button class="st-btn st-btn--primary" data-muse="${esc(m.name)}">Use for ${m.task === "tts" ? "speech" : "transcripts"}</button>` : "";
-    const rm = m.downloaded && !m.planned ? `<button class="st-btn st-btn--danger" data-mremove="${esc(m.name)}"${pulling ? " disabled" : ""}>Remove</button>` : "";
+    const rm = m.downloaded && !m.planned && !m.cloud ? `<button class="st-btn st-btn--danger" data-mremove="${esc(m.name)}"${pulling ? " disabled" : ""}>Remove</button>` : "";
     return `<div class="model-row"><div class="model-row__name"><b>${esc(m.display_name || m.name)}</b><span>${esc(m.name)} · ${esc(facts)}</span></div>${badge}${btn}${rm}</div>`;
   }).join("") : `<p class="muted" style="padding:12px 14px">Nothing matches.</p>`;
 }
@@ -523,7 +530,7 @@ function fillModelPickers() {
     const current = kind === "video" ? media.video_model : kind === "audio" ? (task === "tts" ? media.tts_model : media.stt_model)
       : kind === "music" ? "ace-step-1.5-turbo" : media.image_model;
     const have = (media.models || []).filter((m) => m.kind === kind && m.downloaded && (!task || m.task === task));
-    const opts = have.map((m) => `<option value="${esc(m.name)}"${m.name === current ? " selected" : ""}>${esc(m.display_name || m.name)} (${esc(m.name)}, ${m.size_gb} GB)</option>`);
+    const opts = have.map((m) => `<option value="${esc(m.name)}"${m.name === current ? " selected" : ""}>${esc(m.display_name || m.name)} (${esc(m.name)}, ${m.cloud ? "Cloud API" : `${m.size_gb} GB`})</option>`);
     if (!have.some((m) => m.name === current)) opts.unshift(`<option value="${esc(current)}" selected>${esc(current)} - not downloaded</option>`);
     opts.push(`<option value="__more">Download more in Settings &gt; Models&hellip;</option>`);
     sel.innerHTML = opts.join("");

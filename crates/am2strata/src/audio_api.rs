@@ -17,6 +17,210 @@ use base64::Engine as _;
 use serde_json::{json, Value};
 use std::time::Instant;
 
+pub const GEMINI_STT_MODEL: &str = "gemini-transcribe-1";
+
+pub fn is_gemini_stt(model: &str) -> bool {
+    model == GEMINI_STT_MODEL || model.starts_with("gemini-transcribe")
+}
+
+/// Shared Gemini API key from process env or Jarvis's `G:\Jarvis\.env`.
+pub fn gemini_api_key() -> Option<String> {
+    for var in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    let env_path = std::path::Path::new(r"G:\Jarvis\.env");
+    if let Ok(raw) = std::fs::read_to_string(env_path) {
+        for line in raw.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim() == "GEMINI_API_KEY" {
+                    let trimmed = v.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn detect_audio_mime(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        "audio/wav"
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"fLaC" {
+        "audio/flac"
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"OggS" {
+        "audio/ogg"
+    } else if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        "audio/webm"
+    } else if (bytes.len() >= 3 && &bytes[0..3] == b"ID3")
+        || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+    {
+        "audio/mp3"
+    } else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        "audio/m4a"
+    } else {
+        "audio/wav"
+    }
+}
+
+fn wav_duration_secs(bytes: &[u8]) -> f64 {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return 0.0;
+    }
+    let mut pos = 12usize;
+    let mut byte_rate = 0u32;
+    let mut data_size = 0u32;
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]);
+        let data_start = pos + 8;
+        if id == b"fmt " && data_start + 12 <= bytes.len() {
+            byte_rate = u32::from_le_bytes([
+                bytes[data_start + 8],
+                bytes[data_start + 9],
+                bytes[data_start + 10],
+                bytes[data_start + 11],
+            ]);
+        } else if id == b"data" {
+            data_size = size;
+        }
+        let padded = (size as usize) + ((size as usize) & 1);
+        let Some(next) = data_start.checked_add(padded) else {
+            break;
+        };
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    if byte_rate > 0 {
+        data_size as f64 / byte_rate as f64
+    } else {
+        0.0
+    }
+}
+
+fn parse_gemini_transcript(resp: &Value) -> (String, Option<String>) {
+    let mut texts = Vec::new();
+    let mut lang: Option<String> = None;
+
+    if let Some(steps) = resp["steps"].as_array() {
+        for step in steps {
+            if step["type"] != "model_output" {
+                continue;
+            }
+            if let Some(parts) = step["content"].as_array() {
+                for part in parts {
+                    if part["type"] == "text" {
+                        if let Some(t) = part["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                            texts.push(t.to_string());
+                        }
+                        if lang.is_none() {
+                            if let Some(anns) = part["annotations"].as_array() {
+                                for ann in anns {
+                                    if let Some(lc) = ann["language_code"].as_str().map(str::trim).filter(|l| !l.is_empty()) {
+                                        lang = Some(lc.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if texts.is_empty() {
+        if let Some(outputs) = resp["outputs"].as_array() {
+            for out in outputs {
+                if let Some(t) = out["text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                    texts.push(t.to_string());
+                }
+            }
+        }
+    }
+
+    if texts.is_empty() {
+        if let Some(t) = resp["output_text"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+            texts.push(t.to_string());
+        }
+    }
+
+    (texts.join(" "), lang)
+}
+
+async fn gemini_transcribe(
+    file: &[u8],
+    model: &str,
+    language: Option<&str>,
+) -> Result<(String, String, f64), (StatusCode, &'static str, String)> {
+    let Some(api_key) = gemini_api_key() else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "GEMINI_API_KEY is not configured".into(),
+        ));
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(file);
+    let mime = detect_audio_mime(file);
+    let mut body = json!({
+        "model": model,
+        "input": [{ "type": "audio", "data": b64, "mime_type": mime }]
+    });
+    let lang_hint = language.map(str::trim).filter(|l| !l.is_empty() && *l != "auto");
+    if let Some(lang) = lang_hint {
+        body["generation_config"] = json!({
+            "transcription_config": { "language_codes": [lang] }
+        });
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| (StatusCode::BAD_GATEWAY, "audio_error", format!("Gemini client build failed: {e}")))?;
+    let resp = client
+        .post("https://generativelanguage.googleapis.com/v1beta/interactions")
+        .header("x-goog-api-key", api_key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, "audio_error", format!("Gemini Transcribe request failed: {e}")))?;
+    let status = resp.status();
+    let raw = resp
+        .text()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, "audio_error", format!("Gemini Transcribe response read failed: {e}")))?;
+    if !status.is_success() {
+        let parsed_msg = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+        let msg = parsed_msg.unwrap_or_else(|| raw.chars().take(240).collect());
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "audio_error",
+            format!("Gemini Transcribe failed (HTTP {}): {msg}", status.as_u16()),
+        ));
+    }
+    let val: Value = serde_json::from_str(&raw)
+        .map_err(|e| (StatusCode::BAD_GATEWAY, "audio_error", format!("Gemini Transcribe JSON parse failed: {e}")))?;
+    let (text, detected) = parse_gemini_transcript(&val);
+    let lang = detected
+        .or_else(|| lang_hint.map(str::to_string))
+        .unwrap_or_else(|| "en".to_string());
+    let secs = wav_duration_secs(file);
+    Ok((text, lang, secs))
+}
+
 fn bad(msg: impl Into<String>) -> Response {
     error(StatusCode::BAD_REQUEST, "invalid_request_error", msg)
 }
@@ -194,12 +398,47 @@ fn stamp(t: f64, sep: char) -> String {
     format!("{:02}:{:02}:{:02}{sep}{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
 }
 
+fn transcribe_response(
+    format: &str,
+    text: String,
+    lang: &str,
+    secs: f64,
+    segments: &[Value],
+    model: &str,
+    device: &str,
+    elapsed_s: f64,
+) -> Response {
+    match format {
+        "text" => text.into_response(),
+        "srt" | "vtt" => {
+            let mut out = if format == "vtt" { "WEBVTT\n\n".to_string() } else { String::new() };
+            let fallback;
+            let segs: &[Value] = if segments.is_empty() && !text.trim().is_empty() {
+                fallback = vec![json!({"start": 0.0, "end": secs.max(1.0), "text": text})];
+                &fallback
+            } else {
+                segments
+            };
+            for (i, sg) in segs.iter().enumerate() {
+                let sep = if format == "vtt" { '.' } else { ',' };
+                if format == "srt" {
+                    out.push_str(&format!("{}\n", i + 1));
+                }
+                out.push_str(&format!("{} --> {}\n{}\n\n", stamp(sg["start"].as_f64().unwrap_or(0.0), sep),
+                                      stamp(sg["end"].as_f64().unwrap_or(0.0), sep), sg["text"].as_str().unwrap_or("")));
+            }
+            ([(header::CONTENT_TYPE, if format == "vtt" { "text/vtt" } else { "application/x-subrip" })], out).into_response()
+        }
+        "verbose_json" => Json(json!({"task": "transcribe", "language": lang, "duration": secs, "text": text,
+                                      "segments": segments, "strata": {"model": model, "device": device,
+                                      "seconds": (elapsed_s * 10.0).round() / 10.0}})).into_response(),
+        _ => Json(json!({"text": text})).into_response(),
+    }
+}
+
 async fn transcribe(s: AppState, headers: HeaderMap, req: Request, translate: bool) -> Response {
     if !crate::api_authorized(&s, &headers) {
         return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
-    }
-    if !s.media.available() {
-        return error(StatusCode::NOT_IMPLEMENTED, "not_available", "the media engine is not built");
     }
     let (file, f) = match fields(&s, req).await {
         Ok(x) => x,
@@ -216,7 +455,32 @@ async fn transcribe(s: AppState, headers: HeaderMap, req: Request, translate: bo
     if !matches!(format.as_str(), "json" | "text" | "verbose_json" | "srt" | "vtt") {
         return bad("response_format: json, text, verbose_json, srt or vtt");
     }
-    let model = openai_name(f["model"].as_str(), s.media.stt_model(), &["whisper-1"]);
+    let mut model = openai_name(f["model"].as_str(), s.media.stt_model(), &["whisper-1"]);
+    if is_gemini_stt(&model) {
+        if translate {
+            model = crate::image_gen::DEFAULT_STT_MODEL.to_string();
+        } else {
+            let t0 = Instant::now();
+            let mon = s.mgr.monitor.clone();
+            let id = mon.media_begin("speech-to-text", &model);
+            let _row = crate::monitor::MediaRow::new(&mon, id);
+            let lang_arg = f["language"].as_str();
+            return match gemini_transcribe(&file, &model, lang_arg).await {
+                Ok((text, lang, secs)) => {
+                    let words: usize = text.split_whitespace().count();
+                    mon.media_end(id, "stop", &format!("{secs:.1} s of audio, {words} words, on gemini-api"));
+                    transcribe_response(&format, text, &lang, secs, &[], &model, "gemini-api", t0.elapsed().as_secs_f64())
+                }
+                Err((st, code, msg)) => {
+                    mon.media_end(id, "error", &msg);
+                    error(st, code, msg)
+                }
+            };
+        }
+    }
+    if !s.media.available() {
+        return error(StatusCode::NOT_IMPLEMENTED, "not_available", "the media engine is not built");
+    }
     let m = match audio_model(&s, &model, "stt").await {
         Ok(m) => m,
         Err(r) => return r,
@@ -238,25 +502,21 @@ async fn transcribe(s: AppState, headers: HeaderMap, req: Request, translate: bo
     let words: usize = text.split_whitespace().count();
     s.mgr.monitor.media_end(id, "stop", &format!("{secs:.1} s of audio, {words} words, on the {device}"));
     let segments = r["segments"].as_array().cloned().unwrap_or_default();
-    match format.as_str() {
-        "text" => text.into_response(),
-        "srt" | "vtt" => {
-            let mut out = if format == "vtt" { "WEBVTT\n\n".to_string() } else { String::new() };
-            for (i, sg) in segments.iter().enumerate() {
-                let sep = if format == "vtt" { '.' } else { ',' };
-                if format == "srt" {
-                    out.push_str(&format!("{}\n", i + 1));
-                }
-                out.push_str(&format!("{} --> {}\n{}\n\n", stamp(sg["start"].as_f64().unwrap_or(0.0), sep),
-                                      stamp(sg["end"].as_f64().unwrap_or(0.0), sep), sg["text"].as_str().unwrap_or("")));
-            }
-            ([(header::CONTENT_TYPE, if format == "vtt" { "text/vtt" } else { "application/x-subrip" })], out).into_response()
-        }
-        "verbose_json" => Json(json!({"task": r["task"], "language": r["language"], "duration": secs, "text": text,
-                                      "segments": segments, "strata": {"model": model, "device": device,
-                                      "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0}})).into_response(),
-        _ => Json(json!({"text": text})).into_response(),
+    if format == "verbose_json" {
+        return Json(json!({"task": r["task"], "language": r["language"], "duration": secs, "text": text,
+                           "segments": segments, "strata": {"model": model, "device": device,
+                           "seconds": (t0.elapsed().as_secs_f64() * 10.0).round() / 10.0}})).into_response();
     }
+    transcribe_response(
+        &format,
+        text,
+        r["language"].as_str().unwrap_or(""),
+        secs,
+        &segments,
+        &model,
+        device,
+        t0.elapsed().as_secs_f64(),
+    )
 }
 
 /// A chat's audio attachment as text: the speech-to-text model on the CPU (no GPU turn, so the answer's text model
@@ -272,10 +532,31 @@ pub async fn transcribe_for_check(s: &AppState, b64: &str, language: &str) -> Re
 }
 
 async fn transcribe_as(s: &AppState, b64: &str, language: Option<&str>, accurate: bool) -> Result<(String, f64), String> {
+    let mut model = s.media.stt_model();
+    if !accurate && is_gemini_stt(&model) {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("invalid audio base64: {e}"))?;
+        let mon = s.mgr.monitor.clone();
+        let id = mon.media_begin("speech-to-text", &model);
+        let _row = crate::monitor::MediaRow::new(&mon, id);
+        return match gemini_transcribe(&bytes, &model, language).await {
+            Ok((text, _, secs)) => {
+                mon.media_end(id, "stop", &format!("{secs:.1} s of audio from a chat, {} words, on gemini-api", text.split_whitespace().count()));
+                Ok((text, secs))
+            }
+            Err((_, _, msg)) => {
+                mon.media_end(id, "error", &msg);
+                Err(msg)
+            }
+        };
+    }
     if !s.media.available() {
         return Err("the media engine is not built".into());
     }
-    let mut model = s.media.stt_model();
+    if accurate && is_gemini_stt(&model) {
+        model = crate::image_gen::DEFAULT_STT_MODEL.to_string();
+    }
     if accurate && model != crate::image_gen::DEFAULT_STT_MODEL && audio_model(s, crate::image_gen::DEFAULT_STT_MODEL, "stt").await.is_ok() {
         model = crate::image_gen::DEFAULT_STT_MODEL.to_string();
     }
@@ -471,5 +752,77 @@ pub async fn set_device(State(s): State<AppState>, headers: HeaderMap, Json(req)
     match s.media.set_model("audio_device", d) {
         Ok(()) => Json(json!({"audio_device": d})).into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "io_error", format!("{e:#}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_live_steps_and_fallbacks() {
+        let live_resp = json!({
+            "steps": [{
+                "type": "model_output",
+                "content": [{
+                    "type": "text",
+                    "text": "testing Instant Gemini transcription",
+                    "annotations": [{"type": "word_info", "language_code": "en", "start_index": 0, "end_index": 36}]
+                }]
+            }]
+        });
+        assert_eq!(
+            parse_gemini_transcript(&live_resp),
+            ("testing Instant Gemini transcription".to_string(), Some("en".to_string()))
+        );
+
+        let outputs_resp = json!({
+            "outputs": [{"text": "fallback output text"}]
+        });
+        assert_eq!(
+            parse_gemini_transcript(&outputs_resp),
+            ("fallback output text".to_string(), None)
+        );
+
+        let silence_resp = json!({
+            "id": "v1_test",
+            "status": "completed",
+            "model": "gemini-transcribe-1"
+        });
+        assert_eq!(parse_gemini_transcript(&silence_resp), (String::new(), None));
+    }
+
+    #[test]
+    fn detects_audio_mime_types() {
+        assert_eq!(detect_audio_mime(b"RIFF\x24\x00\x00\x00WAVEfmt "), "audio/wav");
+        assert_eq!(detect_audio_mime(b"ID3\x04\x00\x00"), "audio/mp3");
+        assert_eq!(detect_audio_mime(&[0xFF, 0xFB, 0x90, 0x64]), "audio/mp3");
+        assert_eq!(detect_audio_mime(b"OggS\x00\x02"), "audio/ogg");
+        assert_eq!(detect_audio_mime(b"fLaC\x00\x00\x00\x22"), "audio/flac");
+        assert_eq!(detect_audio_mime(&[0x1A, 0x45, 0xDF, 0xA3]), "audio/webm");
+        assert_eq!(detect_audio_mime(b"\x00\x00\x00\x20ftypM4A "), "audio/m4a");
+    }
+
+    #[test]
+    fn computes_wav_duration_from_header() {
+        // 16 kHz mono 16-bit PCM => 32,000 bytes/sec; 16,000 bytes data => 0.5 sec
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36u32 + 16000u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&16000u32.to_le_bytes()); // sample rate
+        wav.extend_from_slice(&32000u32.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&16000u32.to_le_bytes());
+        wav.resize(44 + 16000, 0);
+
+        let secs = wav_duration_secs(&wav);
+        assert!((secs - 0.5).abs() < 1e-6, "expected 0.5s, got {secs}");
     }
 }

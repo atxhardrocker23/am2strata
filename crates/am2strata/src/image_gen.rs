@@ -661,6 +661,33 @@ fn out_of_memory(e: &str) -> bool {
     e.contains("OUT_OF_MEMORY") || e.to_lowercase().contains("out of memory")
 }
 
+fn gemini_stt_catalog_entry() -> Option<Value> {
+    crate::audio_api::gemini_api_key()?;
+    Some(json!({
+        "name": crate::audio_api::GEMINI_STT_MODEL,
+        "display_name": "Gemini Transcribe 1 (Instant Cloud)",
+        "kind": "audio",
+        "task": "stt",
+        "family": "gemini",
+        "runtime": "gemini-api",
+        "cloud": true,
+        "size_gb": 0.0,
+        "downloaded": true,
+        "description": "Instant cloud speech-to-text via Gemini API (zero RAM/VRAM impact)"
+    }))
+}
+
+fn append_cloud_audio_models(list: &mut Value) {
+    let Some(entry) = gemini_stt_catalog_entry() else {
+        return;
+    };
+    if let Some(arr) = list.as_array_mut() {
+        if !arr.iter().any(|m| m["name"] == crate::audio_api::GEMINI_STT_MODEL) {
+            arr.push(entry);
+        }
+    }
+}
+
 /// GET /api/media/models: the media engine's catalog (image, video, 3D) with what is downloaded, the image model in
 /// use, the download in progress, and the speech models still to come.
 pub async fn models(State(s): State<AppState>, headers: HeaderMap) -> Response {
@@ -674,13 +701,16 @@ pub async fn models(State(s): State<AppState>, headers: HeaderMap) -> Response {
     if !s.media.available() {
         let mut v = base;
         v["models"] = json!([]);
+        append_cloud_audio_models(&mut v["models"]);
         v["note"] = json!(format!("the media engine is not built: cargo build --release --manifest-path crates/strata-media/Cargo.toml --features {}", GPU_FEATURE));
         return Json(v).into_response();
     }
     match s.media.list().await {
         Ok(r) => {
             let mut v = base;
-            v["models"] = r["models"].clone();
+            let mut models = r["models"].clone();
+            append_cloud_audio_models(&mut models);
+            v["models"] = models;
             v["busy"] = json!(r["busy"] == true);
             Json(v).into_response()
         }
@@ -828,7 +858,12 @@ pub async fn set_default(State(s): State<AppState>, headers: HeaderMap, Json(req
     }
     let Some(model) = req["model"].as_str() else { return bad("send {\"model\": ...}") };
     let mut kind = "image".to_string();
-    if s.media.available() {
+    if crate::audio_api::is_gemini_stt(model) {
+        if crate::audio_api::gemini_api_key().is_none() {
+            return bad("GEMINI_API_KEY is not configured");
+        }
+        kind = "stt".to_string();
+    } else if s.media.available() {
         let list = match s.media.list().await {
             Ok(r) => r,
             Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "media_error", format!("{e:#}")),
