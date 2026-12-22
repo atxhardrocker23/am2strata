@@ -503,23 +503,28 @@ impl Engine {
         }
     }
 
-    /// Batch-safe conversation cache flush (`FLUSH_CACHE timeout_ms=<N>` on PolyStrata `v0.2.20-poly.14`+ / PR #737):
+    /// Batch-safe conversation cache flush (`FLUSH_CACHE timeout_ms=<N> [evict_ram=1]` on PolyStrata `v0.2.20-poly.14`+ / PR #737 & #930):
     /// persists completed VRAM/RAM conversations to the disk tier (`.bcs` / `POLYCNV1`) and drains async disk writers
-    /// while keeping model weights resident in VRAM. Returns `(flushed, skipped, timed_out, ms)`.
-    pub async fn flush_cache(&self, timeout_ms: u64) -> Result<(u64, u64, bool, f64)> {
+    /// while keeping model weights resident in VRAM. When `evict_ram` is true, also releases durably persisted parked
+    /// RAM slots. Returns `(flushed, skipped, timed_out, ms, evicted, freed_mib)`.
+    pub async fn flush_cache(&self, timeout_ms: u64, evict_ram: bool) -> Result<(u64, u64, bool, f64, u64, f64)> {
         let clamped_ms = timeout_ms.clamp(100, 30_000);
-        let r = self.flush_cache_step(clamped_ms).await;
+        let r = self.flush_cache_step(clamped_ms, evict_ram).await;
         if matches!(r, Err(Error::Died)) {
             self.inner.broken.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         r
     }
 
-    async fn flush_cache_step(&self, timeout_ms: u64) -> Result<(u64, u64, bool, f64)> {
+    async fn flush_cache_step(&self, timeout_ms: u64, evict_ram: bool) -> Result<(u64, u64, bool, f64, u64, f64)> {
         let _turn = self.inner.turn.lock().await;
         {
             let mut stdin = self.inner.stdin.lock().await;
-            let line = format!("FLUSH_CACHE timeout_ms={timeout_ms}\n");
+            let line = if evict_ram {
+                format!("FLUSH_CACHE timeout_ms={timeout_ms} evict_ram=1\n")
+            } else {
+                format!("FLUSH_CACHE timeout_ms={timeout_ms}\n")
+            };
             if stdin.write_all(line.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
                 return Err(Error::Died);
             }
@@ -543,7 +548,16 @@ impl Engine {
                             let skipped = f.get(2).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
                             let timed_out = f.get(3).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0) != 0;
                             let ms = f.get(4).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
-                            return Ok((flushed, skipped, timed_out, ms));
+                            let mut evicted = 0u64;
+                            let mut freed_mib = 0.0f64;
+                            for tok in f.iter().skip(5) {
+                                if let Some(v) = tok.strip_prefix("evicted=") {
+                                    evicted = v.parse::<u64>().unwrap_or(0);
+                                } else if let Some(v) = tok.strip_prefix("freed_mib=") {
+                                    freed_mib = v.parse::<f64>().unwrap_or(0.0);
+                                }
+                            }
+                            return Ok((flushed, skipped, timed_out, ms, evicted, freed_mib));
                         }
                         "SERR" => return Err(Error::Refused(line.splitn(4, ' ').nth(3).unwrap_or("refused").to_string())),
                         "FATAL" => return Err(Error::Died),

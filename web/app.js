@@ -2109,6 +2109,7 @@ function msgEl(m, i) {
     el.appendChild(meta);
   } else {
     el.innerHTML = `<details class="st-collapse think" hidden><summary>${icon("thinking", "st-icon st-icon--sm")}<span class="think-title"></span>` +
+      `<span class="think-side-chip" data-think-open title="Inspect in side panel">Side panel →</span>` +
       `${icon("chevron", "st-icon st-icon--sm st-chev")}</summary><div class="st-collapse__body thinking"></div></details>` +
       `<div class="st-bubble"></div><div class="st-msg__meta"><span class="meta-text"></span>` +
       `<button class="st-btn st-btn--icon" data-msg-copy aria-label="Copy the answer" title="Copy">${icon("copy")}</button>` +
@@ -2234,22 +2235,40 @@ async function watchJob(id, t) {
   jobs[id].watching = false;
   paintJob(id);
 }
-// the answer's text with the tool blocks where the model called them
+// the answer's text with the tool blocks and live steering updates where they occurred
 function answerHtml(m) {
-  if (!m.tools || !m.tools.length) return markdown(m.text || "");
+  const hasTools = !!(m.tools && m.tools.length);
+  const hasSteers = !!(m.steers && m.steers.length);
+  if (!hasTools && !hasSteers) return markdown(m.text || "");
+  const items = [];
+  (m.tools || []).forEach((t, k) => items.push({kind: "tool", at: t.at || 0, order: k, t, k}));
+  (m.steers || []).forEach((s, idx) => items.push({kind: "steer", at: s.at || 0, order: 10000 + idx, s}));
+  items.sort((a, b) => (a.at - b.at) || (a.order - b.order));
   let html = "", pos = 0;
-  m.tools.forEach((t, k) => {
-    const at = Math.min(Math.max(t.at || 0, pos), m.text.length);
+  for (const it of items) {
+    const at = Math.min(Math.max(it.at, pos), m.text.length);
     if (at > pos) html += markdown(m.text.slice(pos, at));
     pos = at;
-    html += toolHtml(t, k);
-  });
+    if (it.kind === "tool") html += toolHtml(it.t, it.k);
+    else html += `<div class="steer-note"><span class="st-badge">Live update</span><span>${esc(it.s.text)}</span></div>`;
+  }
   return html + markdown(m.text.slice(pos));
 }
 // a tool event from the stream (the `strata_mcp` field of a chunk)
 function onTool(m, x) {
   if (x.event === "limit") { m.limit = x.max_rounds; return; }
   if (x.event === "compacted") { m.compacted = (m.compacted || 0) + (x.results || 0); return; }
+  if (x.event === "steered") {
+    m.steers = m.steers || [];
+    m.steers.push({text: x.text || "", at: m.text.length});
+    const run = [...running.values()].find((b) => b.msg === m);
+    if (run && run.pendingSteers) {
+      const idx = run.pendingSteers.indexOf(x.text);
+      if (idx >= 0) run.pendingSteers.splice(idx, 1);
+      if (run === busy) renderSteerQueue();
+    }
+    return;
+  }
   m.tools = m.tools || [];
   let t = m.tools.find((y) => y.id === x.id);
   if (!t) { t = {id: x.id, name: x.name, at: m.text.length, rat: m.reasoning.length, state: "writing"}; m.tools.push(t); }
@@ -2282,12 +2301,20 @@ function updateAssistant(el, m, streaming) {
     el.querySelector(".think-title").textContent = thinkingNow ? "Thinking…" :
       m.thinkSecs != null ? `Thought for ${fmt(m.thinkSecs, 1)} s` : "Thoughts";
     const body = el.querySelector(".thinking");
-    if (det.open || thinkingNow) body.textContent = m.reasoning;
+    if (det.open || (!thinkSideEnabled && thinkingNow)) body.textContent = m.reasoning;
     else body.dataset.pending = "1";
-    // open while it streams (if wanted), closed once the answer starts - unless the user toggled it themselves
-    if (thinkingNow && settings.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
-    if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
+    // When side thinking panel is enabled, keep inline block compact so user doesn't have to scroll past it
+    if (thinkSideEnabled) {
+      if (det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
+    } else {
+      if (thinkingNow && settings.show && !det.dataset.touched && !det.open) { det._auto = true; det.open = true; }
+      if (!thinkingNow && det.open && !det.dataset.touched) { det._auto = true; det.open = false; }
+    }
+  } else {
+    det.hidden = true;
+    delete det.dataset.active;
   }
+  if (messages.includes(m)) syncThinkPanel(m, streaming);
   const bubble = el.querySelector(".st-bubble");
   if (m.error) {
     bubble.innerHTML = `<div class="msg-error"></div>`;
@@ -2316,8 +2343,10 @@ function renderChat() {
   const chat = $("chat");
   chat.querySelectorAll(".st-msg").forEach((e) => e.remove());
   $("chat-empty").hidden = messages.length > 0;
+  thinkFollowLatest();
   messages.forEach((m, i) => chat.appendChild(msgEl(m, i)));
   for (const m of messages) for (const t of m.tools || []) if (t.job) watchJob(t.job.id, t);
+  syncThinkPanel(null, false);
   scrollDown(true);
 }
 function nearBottom() { const s = $("chat-scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 120; }
@@ -2351,6 +2380,18 @@ $("chat").addEventListener("click", (e) => {
   if (pv) { swipeGo(+pv.closest(".st-msg").dataset.i, -1); return; }
   const nx = e.target.closest("[data-msg-next]");
   if (nx) { swipeGo(+nx.closest(".st-msg").dataset.i, +1); return; }
+  const to = e.target.closest("[data-think-open]");
+  if (to) {
+    e.preventDefault(); e.stopPropagation();
+    openThinkForIndex(+to.closest(".st-msg").dataset.i);
+    return;
+  }
+  const tsum = e.target.closest("details.think > summary");
+  if (tsum && thinkSideEnabled && !e.target.closest(".st-chev")) {
+    e.preventDefault();
+    openThinkForIndex(+tsum.closest(".st-msg").dataset.i);
+    return;
+  }
   // a tool block: its open state lives in the message (the answer is rebuilt while it streams), so the click sets it
   const sum = e.target.closest(".tool-call > summary");
   if (sum) {
@@ -2425,23 +2466,84 @@ function assistantMessages(m) {
   return out;
 }
 
+function renderSteerQueue() {
+  const box = $("steer-queue");
+  if (!box) return;
+  const list = (busy && busy.pendingSteers) || [];
+  if (!list.length) { box.hidden = true; box.innerHTML = ""; return; }
+  box.hidden = false;
+  box.innerHTML = `<span class="steer-queue__label">Queued</span>` +
+    list.map((t) => `<span class="steer-chip" title="${esc(t)}">${esc(t)}</span>`).join("");
+}
+
 function setBusy(on) {
   setTimeout(updateLiveDots, 0);
   $("stop-btn").hidden = !on;
-  $("send-btn").disabled = on;
-  $("composer-hint").textContent = on ? "" : "Shift+Enter: new line";
+  $("redirect-btn").hidden = !on;
+  $("send-btn").disabled = false;
+  $("send-btn").textContent = on ? "Queue" : "Send";
+  $("send-btn").title = on ? "Add info to the active turn (injected at the next tool step or right after)" : "Send";
+  $("composer-hint").textContent = on ? "Enter: queue note · Redirect: interrupt & steer" : "Shift+Enter: new line";
+  renderSteerQueue();
 }
 
-async function send() {
-  const text = $("input").value.trim();
-  if ((!text && !attachments.length) || running.has(current)) return;
-  messages.push({role: "user", text, images: attachments.filter((a) => a.kind === "image"),
-                 files: attachments.filter((a) => a.kind === "file"),
-                 media: attachments.filter((a) => a.kind === "video" || a.kind === "pdf" || a.kind === "audio"), time: Date.now()});
-  attachments = [];
-  renderAttachments();
+function newSteerId() {
+  return (crypto && crypto.randomUUID) ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+async function queueSteer(text) {
+  const b = running.get(current);
+  if (!b || !text) return;
   $("input").value = "";
   autosize();
+  b.pendingSteers.push(text);
+  renderSteerQueue();
+  try {
+    const r = await api("api/chat/steer", {method: "POST", headers: headers(true), body: JSON.stringify({id: b.steerId, text})});
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    toast("info", "Queued for AI", "Will be injected at the next tool round (or right after this reply).", 2500);
+  } catch (err) {
+    toast("warn", "Queued locally", "Will send automatically as soon as this reply finishes.", 3000);
+  }
+}
+
+function redirectChat() {
+  const b = running.get(current);
+  if (!b) return;
+  const typed = $("input").value.trim();
+  const parts = [...(b.pendingSteers || []), ...(typed ? [typed] : [])];
+  if (!parts.length) {
+    toast("info", "Type your redirect first", "Enter instructions in the box, then click Redirect.", 3000);
+    $("input").focus();
+    return;
+  }
+  b.pendingSteers = [];
+  b.redirectText = parts.join("\n\n");
+  $("input").value = "";
+  autosize();
+  renderSteerQueue();
+  clearUsing();
+  b.controller.abort();
+}
+
+async function send(overrideText) {
+  const fromOverride = typeof overrideText === "string";
+  const text = fromOverride ? overrideText.trim() : $("input").value.trim();
+  if (!fromOverride && running.has(current)) {
+    if (!text) return;
+    await queueSteer(text);
+    return;
+  }
+  if (!text && !attachments.length) return;
+  messages.push({role: "user", text, images: fromOverride ? [] : attachments.filter((a) => a.kind === "image"),
+                 files: fromOverride ? [] : attachments.filter((a) => a.kind === "file"),
+                 media: fromOverride ? [] : attachments.filter((a) => a.kind === "video" || a.kind === "pdf" || a.kind === "audio"), time: Date.now()});
+  if (!fromOverride) {
+    attachments = [];
+    renderAttachments();
+    $("input").value = "";
+    autosize();
+  }
   const m = {role: "assistant", text: "", reasoning: "", time: Date.now()};
   messages.push(m);
   saveChat();     // the chat has its id before its answer starts, so the answer stays with it when another is opened
@@ -2449,12 +2551,13 @@ async function send() {
   renderChat();
    const el = $("chat").lastElementChild;
    const controller = new AbortController();
+   const runState = {controller, msg: m, steerId: newSteerId(), pendingSteers: [], redirectText: null, manualStop: false};
    clearUsing();   // a fresh answer starts with no computer/browser in use
-   running.set(chatId, {controller, msg: m});
+   running.set(chatId, runState);
    syncBusy();
 
    try {
-     await streamInto(m, el, controller.signal);
+     await streamInto(m, el, controller.signal, runState.steerId);
    } catch (e) {
      m.error = e.message || String(e);
      toast("error", "The request failed", m.error, 6000);
@@ -2465,6 +2568,11 @@ async function send() {
   updateAssistant(el, m, false);
   saveChat();
   if (chatId === current) scrollDown();
+  const follow = runState.redirectText || (!runState.manualStop && !m.error && runState.pendingSteers.length ? runState.pendingSteers.join("\n\n") : "");
+  if (follow && chatId === current) {
+    await send(follow);
+    return;
+  }
   if (!m.error && !m.stopped && chatId === current) afterAnswer(m);
 }
 
@@ -2512,15 +2620,17 @@ async function regenerateMessage(i) {
    const controller = new AbortController();
    clearUsing();   // regenerating starts a fresh answer with no computer/browser in use
    const chatId = current;
-   running.set(chatId, {controller, msg: m, cutoff: i});
+   const runState = {controller, msg: m, cutoff: i, steerId: newSteerId(), pendingSteers: [], redirectText: null, manualStop: false};
+   running.set(chatId, runState);
    syncBusy();
   if (i < messages.length - 1) {
     toast("info", "Regenerating an earlier answer",
           `${messages.length - i - 1} later message(s) stay in the chat; this request sees the chat up to here.`, 7000);
   }
+  thinkSelectedIdx = i; thinkAutoFollow = false;
   updateAssistant(el, m, true);
   try {
-    await streamInto(m, el, controller.signal);
+    await streamInto(m, el, controller.signal, runState.steerId);
     m.swipes.push(swipeSnapshot(m));
     m.swipeIndex = m.swipes.length - 1;
   } catch (e) {
@@ -2533,6 +2643,8 @@ async function regenerateMessage(i) {
    if (chatId === current) clearUsing();   // the answer is done - hide the pill even if it was driving the computer or browser
    updateAssistant(el, m, false);
    saveChat();
+   const follow = runState.redirectText || (!runState.manualStop && !m.error && runState.pendingSteers.length ? runState.pendingSteers.join("\n\n") : "");
+   if (follow && chatId === current) await send(follow);
 }
 
 // One streamed chat answer's state and its events, whichever way they come: the HTTP stream's SSE lines and the live
@@ -2639,9 +2751,10 @@ async function streamLive(body, st, signal) {
 
 // The request and its stream into answer `m` (shared by send and regenerate). A Stop returns normally with m.stopped
 // set (the partial answer is kept); any other failure is thrown.
-async function streamInto(m, el, signal) {
+async function streamInto(m, el, signal, steerId) {
   const body = {model: remoteModel || health.model, messages: withHints(apiMessages()), stream: true,
                 reasoning_effort: settings.thinking};
+  if (steerId) body.strata_steer_id = steerId;
   if (!(settings.temperature > 0)) {
     body.temperature = 0;
   } else if (!samplingUntouched(settings)) {
@@ -2699,7 +2812,12 @@ async function streamInto(m, el, signal) {
 
 $("composer").onsubmit = (e) => { e.preventDefault(); send(); };
 // stop a running answer (reuses the same AbortController) and hide the "using the computer/browser" pill
-function stopChat() { const b = running.get(current); if (b) b.controller.abort(); clearUsing(); }
+function stopChat() {
+  const b = running.get(current);
+  if (b) { b.manualStop = true; b.pendingSteers = []; b.controller.abort(); }
+  clearUsing();
+}
+$("redirect-btn").onclick = redirectChat;
 $("stop-btn").onclick = stopChat;
 $("use-pill-stop").onclick = stopChat;
 $("input").addEventListener("keydown", (e) => {
@@ -3568,6 +3686,207 @@ function save(blob, name) {
     grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up);
   });
   grip.ondblclick = () => { c.style.removeProperty("--canvas-w"); store.set("canvas-width", null); };
+})();
+
+// ---- side thinking inspector: keep reasoning visible beside the chat without scrolling up
+let thinkSideEnabled = store.get("think-side", true) !== false;
+let thinkSelectedIdx = null;
+let thinkAutoFollow = true;
+let thinkManualOpen = false;
+let thinkLastRenderedIdx = null;
+let thinkLastLen = 0;
+
+function thinkTurns() {
+  const out = [];
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    if (m && m.role === "assistant" && (m.reasoning || isStreaming(m))) out.push(i);
+  }
+  return out;
+}
+
+function thinkFollowLatest() {
+  thinkAutoFollow = true;
+  thinkSelectedIdx = null;
+  thinkManualOpen = false;
+}
+
+function openThinkForIndex(idx) {
+  thinkSideEnabled = true;
+  thinkManualOpen = true;
+  store.set("think-side", true);
+  const turns = thinkTurns();
+  thinkSelectedIdx = idx;
+  thinkAutoFollow = turns.length > 0 && idx === turns[turns.length - 1];
+  syncThinkPanel(messages[idx] || null, messages[idx] ? isStreaming(messages[idx]) : false, true);
+}
+
+function thinkPromptPreview(idx) {
+  for (let k = idx - 1; k >= 0; k--) {
+    const u = messages[k];
+    if (u && u.role === "user") {
+      const t = (u.text || "").replace(/\s+/g, " ").trim();
+      if (t) return t;
+      const att = ((u.media || [])[0] || (u.images || [])[0] || (u.files || [])[0]);
+      if (att && att.name) return `[Attachment: ${att.name}]`;
+    }
+  }
+  return "";
+}
+
+function syncThinkPanel(changedMsg, streaming, forceScrollTop) {
+  const panel = $("think-panel"), btn = $("think-panel-btn");
+  if (!panel || !btn) return;
+  const turns = thinkTurns();
+  const anyStreaming = turns.some((idx) => {
+    const m = messages[idx];
+    return m && isStreaming(m) && !m.text && !!m.reasoning;
+  });
+  btn.setAttribute("aria-pressed", String(thinkSideEnabled));
+  if (anyStreaming) btn.dataset.streaming = "true"; else delete btn.dataset.streaming;
+
+  const withReasoning = turns.filter((idx) => !!(messages[idx] && messages[idx].reasoning));
+  if (!thinkSideEnabled || (!withReasoning.length && !anyStreaming && !thinkManualOpen)) {
+    panel.hidden = true;
+    delete panel.dataset.streaming;
+    $("chat").querySelectorAll("details.think[data-active]").forEach((d) => delete d.dataset.active);
+    return;
+  }
+
+  panel.hidden = false;
+  const pool = withReasoning.length ? withReasoning : turns;
+  let targetIdx = null;
+  if (pool.length) {
+    if (thinkAutoFollow || thinkSelectedIdx == null || !pool.includes(thinkSelectedIdx)) {
+      targetIdx = pool[pool.length - 1];
+      thinkSelectedIdx = targetIdx;
+    } else {
+      targetIdx = thinkSelectedIdx;
+    }
+  }
+
+  $("chat").querySelectorAll(".st-msg").forEach((el) => {
+    const d = el.querySelector("details.think");
+    if (!d) return;
+    if (+el.dataset.i === targetIdx) d.dataset.active = "true";
+    else delete d.dataset.active;
+  });
+
+  const body = $("think-panel-body"), promptEl = $("think-panel-prompt");
+  const pos = targetIdx != null ? pool.indexOf(targetIdx) : -1;
+  $("think-prev").disabled = pos <= 0;
+  $("think-next").disabled = pos < 0 || pos >= pool.length - 1;
+  $("think-jump").disabled = targetIdx == null;
+  $("think-copy").disabled = targetIdx == null || !(messages[targetIdx] && messages[targetIdx].reasoning);
+
+  if (targetIdx == null) {
+    delete panel.dataset.streaming;
+    $("think-panel-title").textContent = "Thinking";
+    $("think-panel-turn").textContent = "";
+    promptEl.hidden = true;
+    body.innerHTML = `<div class="think-panel__empty">Thinking streams here live beside the chat so you never have to scroll back up to read it.</div>`;
+    thinkLastRenderedIdx = null;
+    thinkLastLen = 0;
+    return;
+  }
+
+  const m = messages[targetIdx];
+  const mStreaming = isStreaming(m) && !m.text;
+  if (mStreaming) panel.dataset.streaming = "true"; else delete panel.dataset.streaming;
+  $("think-panel-title").textContent = mStreaming ? "Thinking…" :
+    m.thinkSecs != null ? `Thought for ${fmt(m.thinkSecs, 1)} s` : "Thoughts";
+  $("think-panel-turn").textContent = pool.length > 1 ? `${pos + 1} / ${pool.length}` : (pool.length === 1 ? "1 / 1" : "");
+
+  const pr = thinkPromptPreview(targetIdx);
+  if (pr) {
+    promptEl.hidden = false;
+    promptEl.textContent = `Prompt: ${pr}`;
+    promptEl.title = pr;
+  } else {
+    promptEl.hidden = true;
+  }
+
+  const text = m.reasoning || (mStreaming ? "Thinking…" : "");
+  const wasNearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 90;
+  const switchedTurn = thinkLastRenderedIdx !== targetIdx;
+  if (switchedTurn || body.querySelector(".think-panel__empty") || text.length !== thinkLastLen || !mStreaming) {
+    body.textContent = text;
+    thinkLastRenderedIdx = targetIdx;
+    thinkLastLen = text.length;
+  }
+  if (forceScrollTop) {
+    body.scrollTop = mStreaming ? body.scrollHeight : 0;
+  } else if (mStreaming && (wasNearBottom || switchedTurn)) {
+    body.scrollTop = body.scrollHeight;
+  }
+}
+
+(function () {
+  const p = $("think-panel"), grip = $("think-grip");
+  if (!p || !grip) return;
+  const w = store.get("think-width", null);
+  if (w) p.style.setProperty("--think-w", `${w}px`);
+  grip.addEventListener("pointerdown", (e) => {
+    e.preventDefault(); try { grip.setPointerCapture(e.pointerId); } catch (err) { /* not a live pointer */ }
+    grip.classList.add("dragging"); document.body.classList.add("resizing");
+    const right = p.getBoundingClientRect().right;
+    const side = $("chats").offsetParent ? $("chats").getBoundingClientRect().width : 0;
+    const cvW = !$("canvas").hidden ? $("canvas").getBoundingClientRect().width : 0;
+    const max = Math.max(280, p.parentElement.getBoundingClientRect().width - side - cvW - 340);
+    const move = (ev) => p.style.setProperty("--think-w", `${Math.round(Math.max(280, Math.min(right - ev.clientX, max)))}px`);
+    const up = () => {
+      grip.removeEventListener("pointermove", move); grip.removeEventListener("pointerup", up);
+      grip.classList.remove("dragging"); document.body.classList.remove("resizing");
+      store.set("think-width", parseInt(p.style.getPropertyValue("--think-w"), 10) || null);
+    };
+    grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up);
+  });
+  grip.ondblclick = () => { p.style.removeProperty("--think-w"); store.set("think-width", null); };
+
+  $("think-panel-btn").onclick = () => {
+    thinkSideEnabled = !thinkSideEnabled;
+    thinkManualOpen = thinkSideEnabled;
+    store.set("think-side", thinkSideEnabled);
+    if (thinkSideEnabled) {
+      $("chat").querySelectorAll("details.think").forEach((d) => {
+        if (d.open && !d.dataset.touched) { d._auto = true; d.open = false; }
+      });
+    }
+    syncThinkPanel(null, false);
+  };
+  $("think-close").onclick = () => {
+    thinkSideEnabled = false;
+    thinkManualOpen = false;
+    store.set("think-side", false);
+    syncThinkPanel(null, false);
+  };
+  $("think-prev").onclick = () => {
+    const pool = thinkTurns().filter((idx) => !!(messages[idx] && messages[idx].reasoning));
+    const pos = pool.indexOf(thinkSelectedIdx);
+    if (pos > 0) {
+      thinkSelectedIdx = pool[pos - 1];
+      thinkAutoFollow = false;
+      syncThinkPanel(null, false, true);
+    }
+  };
+  $("think-next").onclick = () => {
+    const pool = thinkTurns().filter((idx) => !!(messages[idx] && messages[idx].reasoning));
+    const pos = pool.indexOf(thinkSelectedIdx);
+    if (pos >= 0 && pos < pool.length - 1) {
+      thinkSelectedIdx = pool[pos + 1];
+      thinkAutoFollow = (pos + 1 === pool.length - 1);
+      syncThinkPanel(null, false, true);
+    }
+  };
+  $("think-jump").onclick = () => {
+    if (thinkSelectedIdx == null) return;
+    const el = $("chat").querySelector(`.st-msg[data-i="${thinkSelectedIdx}"]`);
+    if (el) el.scrollIntoView({behavior: "smooth", block: "start"});
+  };
+  $("think-copy").onclick = () => {
+    if (thinkSelectedIdx == null || !messages[thinkSelectedIdx]) return;
+    copyText(messages[thinkSelectedIdx].reasoning || "", $("think-copy"));
+  };
 })();
 
 // ---- flows: Mermaid, drawn in a sandboxed frame with the library inline (the frame loads nothing)

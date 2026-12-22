@@ -21,6 +21,9 @@ const SKIP_FOR: Duration = Duration::from_secs(600); // ten minutes
 /// Browser-compatible User-Agent used for web searches so endpoints don't treat am2Strata as a blocked bot.
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
+/// Wikimedia-compliant bot User-Agent for Wikipedia API requests (Wikimedia returns 403 on spoofed browser UAs).
+const BOT_UA: &str = "am2strata/1.0 (https://127.0.0.1:8088; mailto:local@localhost)";
+
 /// The built-in order of the search backends; `"web_search.backends"` in the run config overrides it.
 const BACKENDS: [&str; 5] = ["searxng", "duckduckgo", "duckduckgo_lite", "brave", "wikipedia"];
 
@@ -54,8 +57,14 @@ impl WebTools {
         let backends: Vec<String> = c.get("backends").and_then(Value::as_array).map(|a| {
             a.iter().filter_map(|b| b.as_str()).map(str::to_string).collect()
         }).unwrap_or_default();
+        let searxng = c["searxng_url"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| std::env::var("AM2STRATA_SEARXNG_URL").ok())
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
         WebTools {
-            searxng: c["searxng_url"].as_str().map(|u| u.trim_end_matches('/').to_string()).filter(|u| !u.is_empty()),
+            searxng,
             brave_key: c["brave_key"].as_str().map(|u| u.trim().to_string()).filter(|u| !u.is_empty()),
             backends,
             max_results: c["max_results"].as_u64().unwrap_or(8).clamp(1, 20) as usize,
@@ -265,7 +274,7 @@ impl WebTools {
         let base = self.searxng.as_ref().ok_or("searxng is not configured")?;
         let url = reqwest::Url::parse_with_params(&format!("{base}/search"), &[("q", q), ("format", "json"), ("safesearch", "0")])
             .map_err(|e| format!("searxng_url: {e}"))?;
-        let r = Self::client()?.get(url).send().await.map_err(|e| e.to_string())?;
+        let r = Self::client()?.get(url).timeout(Duration::from_secs(15)).send().await.map_err(|e| e.to_string())?;
         if !r.status().is_success() {
             return Err(format!("SearXNG answered {} (is format=json allowed in its settings.yml?)", r.status()));
         }
@@ -307,7 +316,7 @@ impl WebTools {
     async fn wikipedia_search(&self, q: &str, n: usize) -> Result<Vec<Hit>, String> {
         let url = reqwest::Url::parse_with_params("https://en.wikipedia.org/w/api.php", &[("action", "query"), ("list", "search"),
             ("format", "json"), ("srlimit", &n.to_string()), ("srsearch", q)]).map_err(|e| e.to_string())?;
-        let r = Self::client()?.get(url).send().await.map_err(|e| e.to_string())?;
+        let r = Self::client()?.get(url).header(reqwest::header::USER_AGENT, BOT_UA).send().await.map_err(|e| e.to_string())?;
         if !r.status().is_success() {
             return Err(format!("Wikipedia answered {}", r.status()));
         }

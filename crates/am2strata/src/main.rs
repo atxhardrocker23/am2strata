@@ -632,6 +632,7 @@ async fn main() -> Result<()> {
         .route("/api/models/{id}/optimise", post(web::optimise))
         .route("/api/models/{id}/tuned", post(web::set_tuned))
         .route("/api/tools/approve", post(browser::approve))
+        .route("/api/chat/steer", post(run::steer_handler))
         .route("/api/browser", get(browser_api::status))
         .route("/api/browser/step", post(browser_api::step))
         .route("/api/browser/view", get(browser_api::view))

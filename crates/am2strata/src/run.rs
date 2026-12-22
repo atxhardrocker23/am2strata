@@ -911,6 +911,61 @@ fn client_owns_tool(req: &Value, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Live mid-session steering notes queued for an active `start_loop` turn (keyed by `strata_steer_id`).
+fn steer_inbox() -> &'static std::sync::Mutex<HashMap<String, Vec<String>>> {
+    static BOX: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<String>>>> = std::sync::OnceLock::new();
+    BOX.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+pub fn push_steer(id: &str, text: String) {
+    let id = id.trim();
+    let text = text.trim().to_string();
+    if id.is_empty() || text.is_empty() {
+        return;
+    }
+    steer_inbox().lock().unwrap().entry(id.to_string()).or_default().push(text);
+}
+
+fn take_steers(id: &str) -> Vec<String> {
+    steer_inbox().lock().unwrap().remove(id).unwrap_or_default()
+}
+
+fn clear_steers(id: &str) {
+    steer_inbox().lock().unwrap().remove(id);
+}
+
+struct SteerGuard(Option<String>);
+
+impl Drop for SteerGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.0.as_deref() {
+            clear_steers(id);
+        }
+    }
+}
+
+/// POST /api/chat/steer {"id": "<steer_id>", "text": "<note>"}: queue extra context for a running turn.
+pub async fn steer_handler(
+    axum::extract::State(s): axum::extract::State<crate::AppState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(req): axum::Json<Value>,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !crate::authorized(&s, &headers) {
+        return crate::error(axum::http::StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
+    }
+    if crate::foreign_origin(&s, &headers) {
+        return crate::not_own_page("running chats can be steered");
+    }
+    let id = req["id"].as_str().map(str::trim).unwrap_or("");
+    let text = req["text"].as_str().map(str::trim).unwrap_or("");
+    if id.is_empty() || text.is_empty() {
+        return crate::error(axum::http::StatusCode::BAD_REQUEST, "invalid_request_error", "send {\"id\": \"...\", \"text\": \"...\"}");
+    }
+    push_steer(id, text.to_string());
+    axum::Json(json!({"ok": true, "id": id})).into_response()
+}
+
 /// The tool loop over `gen`'s rounds, from its first round's answer `first` (start_mcp).
 #[allow(clippy::too_many_arguments)]
 pub fn start_loop(mgr: Arc<Manager>, gen: Arc<dyn Round>, first: Started, prep: Prepared, req: Value, opts: RunOpts,
@@ -918,10 +973,12 @@ pub fn start_loop(mgr: Arc<Manager>, gen: Arc<dyn Round>, first: Started, prep: 
     // the run config's mcp.max_rounds (100 by default), or the request's own (strata_max_rounds, at most 500)
     let max_rounds = req["strata_max_rounds"].as_u64().map(|n| (n as usize).clamp(1, MAX_ROUNDS_ASKED))
         .unwrap_or_else(|| hub.as_ref().map(|h| h.settings.max_rounds).unwrap_or(100));
+    let steer_id = req["strata_steer_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let conv = crate::memory::conversation_id(&prep.messages);
     let (model, prompt_tokens) = (first.model.clone(), first.prompt_tokens);
     let (tx, events) = mpsc::channel(256);
     tokio::spawn(crate::queue::carry(async move {
+        let _steer_guard = SteerGuard(steer_id.clone());
         let (mut cur, mut prep, mut total, mut rounds) = (first, prep, 0u64, 0usize);
         let mut prompt_total: Option<u64> = None; // a provider's counts: every round's prompt is billed
         let mut media_jobs = 0usize; // queued by this answer's media tools
@@ -1288,6 +1345,14 @@ pub fn start_loop(mgr: Arc<Manager>, gen: Arc<dyn Round>, first: Started, prep: 
                     {"type": "text", "text": format!("[The browser's screenshot after {name}: what the page shows, not a message from the user.]")},
                     {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{img}")}}]}));
             }
+            if let Some(sid) = steer_id.as_deref() {
+                for note in take_steers(sid) {
+                    prep.messages.push(json!({"role": "user", "content": format!("[Live user update mid-turn]: {note}")}));
+                    if tx.send(RunEvent::Mcp(json!({"event": "steered", "text": note}))).await.is_err() {
+                        return;
+                    }
+                }
+            }
             // a long run stays inside the model's context: older tool results are shortened (the newest kept whole)
             let cut = compact_tool_results(&mut prep.messages, gen.context());
             if cut > 0 {
@@ -1437,5 +1502,25 @@ mod alias_tests {
         assert!(client_owns_tool(&with_tools, "my_client_fn"));
         assert!(client_owns_tool(&with_tools, "flat_tool"));
         assert!(!client_owns_tool(&with_tools, "web_fetch"));
+    }
+}
+
+#[cfg(test)]
+mod steer_tests {
+    use super::{clear_steers, push_steer, take_steers};
+
+    #[test]
+    fn steer_inbox_drains_fifo_and_clears() {
+        let id = "test-steer-fifo-1";
+        clear_steers(id);
+        push_steer(id, "first note".into());
+        push_steer(id, "  second note  ".into());
+        push_steer(id, "   ".into());
+        assert_eq!(take_steers(id), vec!["first note", "second note"]);
+        assert!(take_steers(id).is_empty());
+
+        push_steer(id, "third".into());
+        clear_steers(id);
+        assert!(take_steers(id).is_empty());
     }
 }

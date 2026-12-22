@@ -321,6 +321,7 @@ pub async fn clear_snapshots(State(s): State<AppState>, headers: HeaderMap) -> R
 
 /// POST /v1/cache/flush & POST /api/cache/flush: flush active PolyStrata VRAM/RAM conversations to `.bcs` disk cache
 /// and drain async disk writers without unloading model weights from VRAM (PolyStrata PR #737).
+/// Supports optional `{"evict_ram": true}` to release durably persisted parked RAM slots after draining (PR #930).
 pub async fn flush_cache(State(s): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     if !authorized(&s, &headers) {
         return error(StatusCode::UNAUTHORIZED, "authentication_error", "a valid API key is required");
@@ -335,6 +336,7 @@ pub async fn flush_cache(State(s): State<AppState>, headers: HeaderMap, body: ax
     };
     let timeout_ms = parsed.get("timeout_ms").and_then(Value::as_u64).unwrap_or(2500).clamp(100, 30_000);
     let clear_snaps = parsed.get("clear_snapshots").and_then(Value::as_bool).unwrap_or(false);
+    let evict_ram = parsed.get("evict_ram").and_then(Value::as_bool).unwrap_or(false);
     let _p = s.mgr.queue.enter(crate::queue::Need::Any, "flush", "cache", |_| {}).await;
     let freed_snapshots = if clear_snaps { s.mgr.snapshots.clear() } else { 0 };
     let Some(loaded) = s.mgr.current().await else {
@@ -345,11 +347,13 @@ pub async fn flush_cache(State(s): State<AppState>, headers: HeaderMap, body: ax
             "skipped": 0,
             "timed_out": false,
             "ms": 0.0,
+            "evicted": 0,
+            "freed_mib": 0.0,
             "freed_snapshot_bytes": freed_snapshots
         })).into_response();
     };
-    match loaded.engine.flush_cache(timeout_ms).await {
-        Ok((flushed, skipped, timed_out, ms)) => Json(json!({
+    match loaded.engine.flush_cache(timeout_ms, evict_ram).await {
+        Ok((flushed, skipped, timed_out, ms, evicted, freed_mib)) => Json(json!({
             "ok": true,
             "loaded": true,
             "model": loaded.entry.id,
@@ -357,6 +361,8 @@ pub async fn flush_cache(State(s): State<AppState>, headers: HeaderMap, body: ax
             "skipped": skipped,
             "timed_out": timed_out,
             "ms": ms,
+            "evicted": evicted,
+            "freed_mib": freed_mib,
             "freed_snapshot_bytes": freed_snapshots
         })).into_response(),
         Err(strata_engine::Error::Refused(why)) => Json(json!({

@@ -95,6 +95,7 @@
       <div class="composer-wrap">
         <form class="st-composer" id="composer">
           <div class="attachments" id="attachments" hidden></div>
+          <div class="steer-queue" id="steer-queue" hidden></div>
           <textarea id="input" rows="2" placeholder="Ask anything&hellip;" aria-label="Message"></textarea>
           <div class="st-composer__bar">
             <button type="button" class="st-btn st-btn--icon" id="attach-btn" title="Attach a file (or drop it here)" aria-label="Attach files">
@@ -106,12 +107,15 @@
               <button type="button" role="radio" data-v="none">Off</button><button type="button" role="radio" data-v="low">Low</button>
               <button type="button" role="radio" data-v="medium">Medium</button><button type="button" role="radio" data-v="high">High</button>
             </div>
+            <button type="button" class="st-btn st-btn--icon think-dock-toggle" id="think-panel-btn" title="Toggle side thinking panel" aria-label="Toggle side thinking panel" aria-pressed="true">
+              <svg class="st-icon"><use href="web/sprite.svg#i-thinking"/></svg></button>
             <button type="button" class="st-btn st-btn--icon" id="export-btn" title="Save this chat as Markdown" aria-label="Save this chat">
               <svg class="st-icon"><use href="web/sprite.svg#i-download"/></svg></button>
             <button type="button" class="st-btn st-btn--icon" id="sampling-btn" title="Sampling for this browser" aria-label="Sampling">
               <svg class="st-icon"><use href="web/sprite.svg#i-settings"/></svg></button>
             <span class="spacer"></span>
             <span class="composer-hint" id="composer-hint"></span>
+            <button type="button" class="st-btn st-btn--secondary" id="redirect-btn" title="Interrupt current generation, keep progress so far, and redirect immediately" hidden>Redirect</button>
             <button type="button" class="st-btn st-btn--secondary" id="stop-btn" hidden>
               <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-stop"/></svg>Stop</button>
             <button type="submit" class="st-btn st-btn--primary st-btn--send" id="send-btn" aria-label="Send">Send</button>
@@ -119,6 +123,23 @@
         </form>
       </div>
     </div>
+    <!-- side thinking inspector: live & historical reasoning beside the chat without scrolling up -->
+    <aside class="think-panel" id="think-panel" aria-label="Thinking inspector" hidden>
+      <div class="think-panel__grip" id="think-grip" title="Drag to resize (double-click: default width)" role="separator" aria-orientation="vertical"></div>
+      <div class="think-panel__bar">
+        <svg class="st-icon st-icon--sm think-panel__icon"><use href="web/sprite.svg#i-thinking"/></svg>
+        <span class="think-panel__title" id="think-panel-title">Thinking</span>
+        <span class="think-panel__turn muted small" id="think-panel-turn"></span>
+        <span class="spacer"></span>
+        <button type="button" class="st-btn st-btn--icon" id="think-prev" title="Previous thinking turn" aria-label="Previous thinking turn">‹</button>
+        <button type="button" class="st-btn st-btn--icon" id="think-next" title="Next thinking turn" aria-label="Next thinking turn">›</button>
+        <button type="button" class="st-btn st-btn--icon" id="think-jump" title="Scroll chat to this message" aria-label="Scroll chat to this message"><svg class="st-icon"><use href="web/sprite.svg#i-eye"/></svg></button>
+        <button type="button" class="st-btn st-btn--icon" id="think-copy" title="Copy thinking text" aria-label="Copy thinking text"><svg class="st-icon"><use href="web/sprite.svg#i-copy"/></svg></button>
+        <button type="button" class="st-btn st-btn--icon" id="think-close" title="Close thinking panel" aria-label="Close thinking panel"><svg class="st-icon"><use href="web/sprite.svg#i-close"/></svg></button>
+      </div>
+      <div class="think-panel__prompt muted small" id="think-panel-prompt" hidden></div>
+      <div class="think-panel__body" id="think-panel-body"></div>
+    </aside>
     <!-- the canvas: what an answer makes, beside the chat. Its controls follow what it shows:
          html (Preview, Code, Console when the page has issues), flow (a Mermaid diagram: Flow, Source, Sketch; exports),
          python (Output, Code), web (another site, with an address bar). Drag its left edge to resize. -->
